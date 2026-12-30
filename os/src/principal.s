@@ -11,7 +11,7 @@
 ; repite. Con Select pulsado solo valen derecha e izquierda (saltan a la letra siguiente o anterior): Select y luego
 ; Select+A es el reset del kit Lava. La lista va en orden alfabético (orden.s), con las carpetas primero; con el
 ; cursor quieto, la fila 26 muestra el mapper, los tamaños y si el juego tiene pila. La carpeta y el juego del último
-; lanzamiento se guardan en la PRG-RAM con pila (banco 8): al encender, el menú vuelve a ellos. Select+Start abre la
+; lanzamiento se guardan en la PRG-RAM con pila (banco 8): al encender, el menú vuelve a ellos. Un toque de Select (o Select+Start) abre la
 ; pantalla de opciones: el volumen del sonido de expansión (reg 137 del FPGA al lanzar), también en el banco 8.
 ;
 ; Los nombres: el largo (LFN) si lo hay, si no el 8.3 (con las minúsculas que marca Windows en el byte 12); sin la
@@ -27,22 +27,21 @@
         .include "version.inc"
         .include "textos_ids.inc"
 
-        .export principal, nmi, ppu_dir, cadena, info_de_ent, dec16, fila_blanca, copia_src, fuente
+        .export principal, nmi, ppu_dir, cadena, info_de_ent, dec16, fila_blanca, copia_src
         .export vol_reg, textos_fijos, espacio, sin_scroll, repetir, subir_filas, releer_lista
-        .export sf_tiles, reg_chr, ruta_n
-        .exportzp tmp2, pagina, fila_c
-        .export fila_roja, fila_info, reencender, firma_opc, opc_bits, opc_idi, opc_rst, pintar_fijos, compon_ayuda, temas
+        .export fila_roja, fila_info, fila_reg, reencender, firma_opc, opc_bits, opc_rst, pintar_fijos, compon_ayuda, temas
+        .export filas_txt, fuente, paleta, reg_chr, borrar_pantalla, compon_diag, fila_dst, marca_fila
         .exportzp antes, nuevos, fila_sub, filas_pend, sel_ant
-        .import txt_src, txt_ptr, idioma_arranque, ovl_localizar, ovl_cargar, fuente_alta
+        .import txt_src, txt_ptr, ovl_localizar, ovl_cargar
+        .import zh_cargar, zh_pintar, zh_ok, zh_cabe_fila
+        .import zh_prepara, zh_prepara_src, zh_escribe
+        .importzp zh_lista
         .exportzp ptr, dst, src, botones, nmis, mando_on, w16
-        .import banco, mj_recargar, mj_log, cargar_ultimo, guardar_ultimo
-        .export ruta_n, abrir_actual
-        .exportzp cur_k, cur_k_ok, sel_k, tmp
+        .import banco
         .import tipo_arranque, arranques, resets, vueltas
         .import sd_iniciar, sd_error, sd_r1, sd_sdhc
-        .import fat_montar, dir_abrir_raiz, dir_abrir_c, dir_siguiente, dir_guardar, dir_restaurar, ent_clus, n_edfc
+        .import fat_montar, dir_abrir_raiz, dir_abrir_c, dir_siguiente, dir_guardar, dir_restaurar, ent_clus
         .import fat_error, fat_tipo, fat_spc, lfn_buf, lfn_val
-        .import n_punto
         .import lanzar, l_error, nombre_rbf, ultimo_juego, ult_pagina, ult_fila
         .import partida_pendiente, pt_err, banco_marca, fds_pend, partida_nombre, gg_pantalla, gg_aviso
         .import orden_ini, orden_clave, orden_fin, orden_k, orden_letra, ord_ok, orden_pos_ptr, orden_pos_traer
@@ -58,10 +57,13 @@ ESC_ESPERA = 60                 ; fotogramas quieto con el nombre al principio a
 ESC_PASO   = 8                  ; fotogramas por letra
 ESC_FINAL  = 90                 ; fotogramas quieto con el final a la vista: 1,5 s
 AVISO_FOT = 240                ; fotogramas que dura un aviso (M_GUARDADA, M_DISCO): 4 s
-FILA_T   = 6                    ; fila de tiles de la pantalla de la primera fila de la lista (FILA_LISTA)
-FILA_AYU = FILAS + 2            ; fila de filas_txt para la fila 27 de la pantalla
+FILA_T   = 4                    ; fila de tiles de la primera fila de la lista (a doble alto: 4-5, 6-7, ...)
+FILA_AYU = FILAS + 2            ; fila lógica de la ayuda (tiles 26-27)
+FILA_DIAG = FILAS + 3           ; fila lógica del diagnóstico (tiles 28-29)
 BLOQ    = 16                    ; entradas por bloque de la caché pag_pos (posición del recorrido al principio de cada uno)
 MAX_PAG = 255                   ; páginas que se recuerdan: 4080 entradas por carpeta como mucho
+PROF    = 8                     ; carpetas de profundidad
+NOM     = 20                    ; caracteres del nombre de cada carpeta de la ruta
 LFN_MAX = 64                    ; tamaño de lfn_buf (fat.s)
 
 ; ------------------------------------------------------------------------------------------------ variables
@@ -98,7 +100,6 @@ info_pag:   .res 1              ; dónde estaba el cursor la última vez (fila 2
 info_fila:  .res 1
 info_cnt:   .res 1              ; fotogramas que faltan para leer la información (0 = ya está o no toca)
 info_borrar: .res 1             ; 1 = vaciar la fila 26 (el cursor se ha movido)
-info_ocul:  .res 1              ; fotogramas que faltan para borrar la información ya mostrada (0 = nada que borrar)
 rep_dir:    .res 1              ; dirección mantenida y fotogramas que lleva (repetición)
 rep_cnt:    .res 1
 pad_ant:    .res 1              ; la lectura anterior del mando, sin filtrar (NMI)
@@ -115,16 +116,15 @@ msg_num:    .res 1              ; mensaje que se está mostrando (L_* o M_*), mi
 ayuda_msg:  .res 1              ; mensaje cuya ayuda está en la fila 27 (0 = la ayuda fija o el «Mando:» del diagnóstico)
 aviso_cnt:  .res 1              ; fotogramas que faltan para que un aviso (M_GUARDADA, M_DISCO) se borre solo (0 = nada)
 idi_fallo:  .res 1              ; L_SINLANG si al arrancar no se pudo cargar el idioma guardado
-mando_lo:   .res 1              ; byte bajo de la dirección de la PPU donde van los botones del mando en vivo (diagnóstico)
+sel_tap:    .res 1              ; Select solo: fotogramas que lleva pulsado (1-30 = toque; 31 = mantener, kit Lava)
 
         .segment "BSS"
 vol_reg:    .res 6              ; volumen del sonido de expansión de cada chip: FDS, VRC6, VRC7, 5B, N163, MMC5; 0-8 (4 = calibrado),
                                 ; el valor del reg 137 al lanzar un juego con ese chip (lanzar.s)
-opc_rst:    .res 1              ; bit 0 = RESET reinicia el juego, bit 1 = ocultar la carpeta EDFC (de fábrica 0): N8OP +15 (y +16 = su suma + $A5); lanzar.s, reg 136
-opc_idi:    .res 1              ; idioma elegido (0-6: os.inc, IDIOMAS): N8OP +23 (y +24 = su suma con +7)
+opc_rst:    .res 1              ; RESET reinicia el juego (1; de fábrica 0): N8OP +15 (y +16 = su suma + $A5); lanzar.s, reg 136
 opc_bits:   .res 1              ; opciones: bit 0 = diagnóstico a la vista (de fábrica, 0); bit 1 = 1: no abrir el último juego al
                                 ; encender (de fábrica, 0 = sí); bits 2-3 = tema de colores (0 = clásico); bits 4-5 = idioma
-                                ; (solo al guardar y al cargar; el que vale es opc_idi); bit 6 = 1: tras RESET en un juego, el menú
+                                ; (0 inglés, 1 español, 2 portugués; el 3 no vale); bit 6 = 1: tras RESET en un juego, el menú
                                 ; abre la raíz con el cursor arriba (de fábrica, 0 = vuelve al juego); bit 7 = 1: trucos Game Genie
                                 ; activados (de fábrica, 0 = no) (opciones.s, idioma.s, gg.s)
 diag_err:   .res 1              ; código del error de la tarjeta o de la FAT que se ve en la fila de la SD
@@ -135,7 +135,7 @@ esc_cnt:    .res 1              ; fotogramas hasta el siguiente paso
 
         .segment "GRANDE"
 pag_pos:    .res 12 * MAX_PAG   ; posición del recorrido al principio de cada página (fat.s: dir_guardar)
-filas_txt:  .res (FILAS + 3) * ANCHO    ; fila 0: cabecera (carpeta y página); 1-20: la lista; 21: información; 22: fila 27 de la pantalla
+filas_txt:  .res (FILAS + 4) * ANCHO    ; 0: cabecera; 1-10: la lista; 11: información; 12: ayuda; 13: diagnóstico (zh16.s)
 filas_dir:  .res FILAS          ; $10 = la fila es una carpeta
 esc_buf:    .res LFN_MAX + 1    ; el nombre entero de la fila elegida (con extensión, y «/» si es carpeta), para desplazarlo
 corto_buf:  .res 14             ; nombre 8.3 como texto
@@ -145,7 +145,7 @@ ruta_clus:  .res 4 * PROF       ; clúster de cada carpeta de la ruta
 ruta_pag:   .res PROF           ; página y fila del cursor en la carpeta de arriba (para volver con B)
 ruta_fila:  .res PROF
 ruta_nom:   .res NOM * PROF     ; nombre de cada carpeta (para la cabecera)
-; (RUTA_TAM, en os.inc: ruta_n ... ruta_nom, seguidos)
+RUTA_TAM = 1 + 4 * PROF + PROF + PROF + NOM * PROF      ; ruta_n ... ruta_nom, seguidos
 
 ; ------------------------------------------------------------------------------------------------ código
         .segment "CODE"
@@ -165,16 +165,6 @@ ruta_nom:   .res NOM * PROF     ; nombre de cada carpeta (para la cabecera)
 .endmacro
 
 principal:
-        lda     $5FF8                   ; multijuego (112.RBF): ¿vuelta para cargar otro trozo? (si no, bus abierto: $5F)
-        cmp     #$4D
-        bne     @no_mj
-        jsr     sd_iniciar
-        bcs     @no_mj
-        jsr     fat_montar
-        bcs     @no_mj
-        jsr     ovl_localizar
-        jsr     mj_log                  ; 111.RBF: EDFC/MJLOG.TXT (si está) y mj_recargar: carga el trozo y vuelve al juego; solo vuelve aquí si algo falla
-@no_mj:
         lda     #$FF
         sta     dir_min
         jsr     opc_cargar              ; el volumen guardado (también para el modo banco)
@@ -186,11 +176,6 @@ principal:
         jsr     subir_fuente
         jsr     paleta
         jsr     borrar_pantalla
-        lda     #<textos
-        sta     ptr
-        lda     #>textos
-        sta     ptr+1
-        jsr     textos_fijos            ; el título; el diagnóstico se pinta al final (pintar_fijos)
 
         lda     #$80                    ; NMI activa con la pantalla apagada: cuenta fotogramas y lee el mando
         sta     PPUCTRL
@@ -206,14 +191,15 @@ principal:
         bcc     :+
         jmp     @error_fat
 :       jsr     ovl_localizar           ; EDFC/OS.BIN: de ahí se leen los overlays (overlay.s)
-        lda     #0                      ; el idioma guardado a la ranura (si no está ya); si falla, su aviso va el último
+        jsr     fuente_alta             ; y de ahí mismo, la mitad alta de la fuente 8px ($80-$FF: pantallas de fase 2)
+        lda     #0
         sta     idi_fallo
-        jsr     idioma_arranque
-        bcc     :+
+        sta     sel_tap
+        jsr     zh_cargar               ; los glifos chinos de EDFC/ZH.BIN (sin él, cuadros y aviso L_SINLANG)
+        bne     :+
         lda     #L_SINLANG
         sta     idi_fallo
-:       jsr     fuente_alta             ; la mitad alta de la fuente ($80-$FF), la del idioma
-        jsr     partida_pendiente       ; la partida del último juego (vuelta de juego o encendido con pila)
+:       jsr     partida_pendiente       ; la partida del último juego (vuelta de juego o encendido con pila)
         sta     msj_ini
         jsr     fds_pend                ; y su disco FDS (solo al volver: la SRAM PRG no tiene pila)
         cmp     #0
@@ -291,8 +277,6 @@ principal:
 @sin_k: lda     #1
         sta     sd_bien
         jsr     leer_pagina
-        ldx     #FILAS + 1
-        jsr     subir_filas
         jmp     @pantalla
 @error_sd:
         lda     sd_error
@@ -302,12 +286,13 @@ principal:
 @error: sta     diag_err
 
 @pantalla:
-        jsr     pintar_fijos            ; (con la pantalla todavía apagada) diagnóstico o ayuda, y el error de la SD si lo hay
+        jsr     compon_diag             ; la fila lógica del diagnóstico (o el error de la SD)
+        jsr     compon_ayuda
+        lda     #0
+        jsr     zh_pintar               ; reparte tiles, sube glifos y pinta el menú a 16 px (zh16.s)
         lda     #$FF
         sta     sel_ant
         jsr     fila_roja               ; ninguna fila en rojo todavía (un RESET dentro del OS no apaga el registro)
-        lda     #FILA_INFO_T            ; la línea de información (mapper, tamaños) en el color 3 (issue #16)
-        jsr     fila_info
         lda     #$FF
         sta     antes                   ; lo que esté pulsado al encender la pantalla no cuenta
         sta     info_pag                ; ($FF) la información del juego, cuando el cursor se quede quieto
@@ -326,32 +311,34 @@ encender:
         lda     #%00001010              ; fondo visible, también en la columna izquierda
         sta     PPUMASK
 
-; Un paso por fotograma, sincronizado con la NMI. Lo que escribe en la PPU va al principio (VBlank): dos filas de
-; texto pendientes como mucho (unas 600 ciclos cada una), el mando (solo con el diagnóstico) y el cursor (dos filas).
-; Con la pantalla encendida, nada más escribe en la PPU: todo pasa por aquí (filas_pend / subir_filas).
+; Un paso por fotograma, sincronizado con la NMI. En el VBlank solo se escribe la fila ya expandida en el
+; fotograma anterior (zh_escribe: 60 escrituras) y sin_scroll: expandir una fila de 16 px cuesta miles de
+; ciclos y hacerlo en el VBlank escribía ya en pantalla (medido: 3538 ciclos tras la NMI; en hardware,
+; tiles basura en los blancos). La expansión (zh_prepara: cola, cursor, nombre largo) va durante la
+; pantalla, que no toca la PPU. Una fila por fotograma, como mucho.
 bucle:
         lda     nmis
 @vb:    cmp     nmis
         beq     @vb
-        lda     filas_pend              ; ¿hay filas que subir en este fotograma? (el cursor espera)
+        jsr     zh_escribe              ; la fila preparada, al principio del VBlank
+        jsr     sin_scroll
+        lda     filas_pend              ; ¿hay filas en cola? (el cursor y el nombre largo esperan)
         sta     pend_ini
         lda     pagina                  ; dónde está el cursor, por si llega un RESET en el menú (principal: @no_frio2)
         sta     ult_pagina
         lda     fila_c
         sta     ult_fila
-        ldx     #2
-        jsr     subir_filas
         lda     opc_bits                ; el mando en vivo, solo con el diagnóstico
         and     #1
         beq     :+
         lda     ayuda_msg               ; con la ayuda de un error en la fila 27, el mando en vivo espera
         bne     :+
         jsr     valores_vivos
-:       jsr     esc_pinta               ; (el nombre largo de la fila elegida; el cursor solo escribe si se ha movido)
-        jsr     cursor
-        jsr     sin_scroll
+:       jsr     esc_pinta               ; prepara el nombre largo desplazado (se escribe en el VBlank siguiente)
+        jsr     cursor                  ; prepara la fila anterior del cursor y pone el rojo
         jsr     entrada
         jsr     info_tick
+        jsr     subir_filas             ; prepara la cabeza de la cola si no hay fila preparada
         jmp     bucle
 
 ; Cursor y fila seleccionada en rojo: la FPGA sirve la fuente roja (tabla $1000) en la fila de tiles que dice su registro 142
@@ -374,8 +361,9 @@ cursor: lda     sd_bien
         jsr     fila_ppu
         lda     fila_c
 @pon:   sta     sel_ant
+        asl     a                       ; a doble alto: tiles 4 + 2 * fila, con el bit de pareja
         clc
-        adc     #FILA_T                 ; la fila de tiles de la pantalla
+        adc     #FILA_T + $40
         bne     fila_roja
 @rep:   lda     #0
         sta     repintar
@@ -401,28 +389,10 @@ fila_reg:
         sta     REG_DAT
         rts
 
-; Escribe en la PPU la fila X de la lista (su texto de filas_txt).
+; Prepara la fila X de la lista (su texto de filas_txt, a 16 px) para el VBlank siguiente.
 fila_ppu:
         inx                             ; filas_txt: la fila 0 es la cabecera
-        lda     txt_lo,x
-        sta     ptr
-        lda     txt_hi,x
-        sta     ptr+1
-; Lo mismo con las 30 letras de (ptr) (X = la fila + 1).
-fila_ptr:
-        lda     sub_hi,x
-        pha
-        lda     sub_lo,x
-        tax
-        pla
-        jsr     ppu_dir
-        ldy     #0
-@t:     lda     (ptr),y
-        sta     PPUDATA
-        iny
-        cpy     #ANCHO
-        bne     @t
-        rts
+        jmp     zh_prepara
 
 ; Nombre largo de la fila elegida (en rojo): si pasa de ANCHO letras, tras 1 s quieto se desplaza una letra cada 8 fotogramas
 ; hasta ver el final, se queda 1,5 s y vuelve al principio (la fila tal como está en filas_txt, con su «…»), y así mientras el
@@ -458,7 +428,7 @@ esc_pinta:
         sta     ptr+1
         ldx     fila_c
         inx
-        jmp     fila_ptr
+        jmp     zh_prepara_src
 @vuelta:
         lda     #0
         sta     esc_pos
@@ -504,37 +474,24 @@ esc_preparar:
         sta     esc_act
 @fin:   rts
 
-; Sube a la PPU hasta X filas de texto pendientes (filas_txt -> pantalla).
+; Prepara la cabeza de la cola de filas pendientes (filas_txt, a 16 px: zh16.s) si no hay ya una fila
+; preparada (cursor o nombre largo): se escribe en el VBlank siguiente (zh_escribe, en bucle).
 subir_filas:
-        stx     cuenta
-@b:     lda     filas_pend
+        lda     zh_lista
+        bne     @fin
+        lda     filas_pend
         beq     @fin
         ldx     fila_sub
-        lda     sub_hi,x
-        pha
-        lda     sub_lo,x
-        tax
-        pla
-        jsr     ppu_dir
-        ldx     fila_sub
-        lda     txt_lo,x
-        sta     ptr
-        lda     txt_hi,x
-        sta     ptr+1
-        ldy     #0
-@c:     lda     (ptr),y
-        sta     PPUDATA
-        iny
-        cpy     #ANCHO
-        bne     @c
+        jsr     zh_prepara
         inc     fila_sub
         dec     filas_pend
-        dec     cuenta
-        bne     @b
 @fin:   rts
 
-; Mando: con Select pulsado, solo Select+Start (opciones) y Select+derecha/izquierda (letra). Abajo/arriba: cursor
-; (cambia de página en el borde); derecha/izquierda: página; A o Start solos: abrir; B solo: volver.
+; Mando: un toque de Select solo (pulsar y soltar en menos de medio segundo, sin tocar nada más) abre las
+; opciones al soltar; Select+Start también. Con Select mantenido solo valen derecha e izquierda (letra): el
+; toque se decide al soltar para no romper ni el salto por letra ni el reset del kit Lava (Select ~2,5 s y
+; luego Select+A: mantener pasa de 30 fotogramas y ya no cuenta como toque). Abajo/arriba: cursor (cambia de
+; página en el borde); derecha/izquierda: página; A o Start solos: abrir; B solo: volver.
 entrada:
         lda     antes
         eor     #$FF
@@ -544,8 +501,25 @@ entrada:
         sta     antes
         jsr     repetir
         lda     sd_bien
-        beq     @fin
+        bne     :+
+        rts
+:       lda     botones
+        cmp     #%00100000
+        beq     @sel_solo
+        lda     sel_tap
+        beq     @ruta
         lda     botones
+        bne     @sel_cancela            ; otro botón (con o sin Select): ya no es un toque
+        lda     sel_tap                 ; soltado sin nada más: opciones si fue un toque corto
+        cmp     #31
+        bcs     @sel_cancela
+        lda     #0
+        sta     sel_tap
+        jmp     opciones
+@sel_cancela:
+        lda     #0
+        sta     sel_tap
+@ruta:  lda     botones
         and     #%00100000
         beq     @sin_sel
         lda     nuevos                  ; Select + Start: opciones
@@ -560,6 +534,20 @@ entrada:
         and     #%00000010
         beq     @fin
         jmp     letra_ant
+@sel_solo:
+        lda     nuevos
+        and     #%00100000
+        beq     @sel_sigue
+        lda     #1                      ; recién pulsado y solo: empieza a contar el toque
+        sta     sel_tap
+        rts
+@sel_sigue:
+        lda     sel_tap
+        beq     @fin2
+        cmp     #31
+        bcs     @fin2
+        inc     sel_tap
+@fin2:  rts
 @sin_sel:
         lda     nuevos
         and     #%00000100
@@ -883,16 +871,14 @@ traer_k:
         clc
 @fin:   rts
 
-; A:X = puesto de la fila A de la página a la vista (pagina x 20 + A); también en w16.
+; A:X = puesto de la fila A de la página a la vista (pagina x FILAS + A); también en w16.
 puesto: sta     tmp
         lda     pagina
         sta     w16
         lda     #0
         sta     w16+1
         asl     w16
-        rol     w16+1
-        asl     w16
-        rol     w16+1                   ; 4 x página
+        rol     w16+1                   ; 2 x página
         lda     w16
         sta     tmp3
         lda     w16+1
@@ -900,14 +886,14 @@ puesto: sta     tmp
         asl     w16
         rol     w16+1
         asl     w16
-        rol     w16+1                   ; 16 x página
+        rol     w16+1                   ; 8 x página
         lda     w16
         clc
         adc     tmp3
         sta     w16
         lda     w16+1
         adc     tmp3+1
-        sta     w16+1                   ; 20 x página
+        sta     w16+1                   ; 10 x página
         lda     w16
         clc
         adc     tmp
@@ -917,16 +903,16 @@ puesto: sta     tmp
 :       ldx     w16+1
         rts
 
-; w16 / 20: A = cociente, X = resto (w16 queda destruido). Por restas: solo para puestos (como mucho 4095).
+; w16 / 10: A = cociente, X = resto (w16 queda destruido). Por restas: solo para puestos (como mucho 4095).
 div20:  ldx     #0
 @m:     lda     w16+1
         bne     @r
         lda     w16
-        cmp     #20
+        cmp     #10
         bcc     @fin
 @r:     lda     w16
         sec
-        sbc     #20
+        sbc     #10
         sta     w16
         bcs     :+
         dec     w16+1
@@ -957,9 +943,8 @@ lanzar_vista:                           ; A = PPUMASK durante la carga (lanzar.s
         pha
         lda     fat_error               ; (el código de «SD read error: xx»: escanear lo borra)
         pha
+        jsr     zh_cargar               ; el juego pudo pisar el banco 7 (los glifos chinos)
         jsr     escanear                ; la partida pudo pisar las claves del orden (PRG-RAM): se rehacen
-        jsr     subir_fuente            ; y la CHR del juego, la fuente (el multijuego falla tras copiarla): sin esto, el
-        jsr     fuente_alta             ; mensaje sale con los gráficos de la ROM (pantalla apagada desde `falla`)
         pla
         sta     fat_error
         pla
@@ -982,7 +967,6 @@ mensaje:
         lda     #0
         sta     info_cnt
         sta     info_borrar
-        sta     info_ocul               ; (el mensaje se queda: no es información que se borre a los 3 s)
         lda     #REG_CHR                ; la fuente: el lanzador puede haber movido el banco de la CHR
         sta     REG_SEL
         lda     #0
@@ -1040,9 +1024,13 @@ mensaje:
         jmp     @ayuda
 @aviso: lda     #AVISO_FOT
         sta     aviso_cnt
-@ayuda: jsr     compon_ayuda            ; (la fila 27 es la ayuda del error o, si no, la de siempre)
-        lda     #FILA_AYU
-        jsr     marca_fila
+@ayuda: jsr     compon_ayuda            ; (la ayuda del error o, si no, la de siempre)
+        jsr     compon_diag
+        lda     #0
+        sta     filas_pend
+        jsr     zh_pintar               ; el mensaje puede traer glifos nuevos: se reparte y se pinta (zh16.s)
+        lda     #1
+        sta     repintar
 reencender:
         ldx     #$FF
         txs
@@ -1131,7 +1119,7 @@ abrir_actual:
         bne     @c
         jmp     dir_abrir_c
 
-; Siguiente entrada que se lista (salta «.», «..», lo oculto, lo que empieza por punto y, si se pide en las opciones, EDFC en la raíz: issue 39). Acarreo = 1 al final.
+; Siguiente entrada que se lista (salta «.», «..», lo oculto y lo que empieza por punto). Acarreo = 1 al final.
 ent_sig:
 @otra:  jsr     dir_siguiente
         bcs     @fin
@@ -1148,19 +1136,7 @@ ent_sig:
         lda     lfn_buf
         cmp     #'.'
         beq     @otra
-@ok:    lda     opc_rst                 ; (bit 1: «Ocultar carpeta EDFC»)
-        and     #2
-        beq     @si
-        lda     ruta_n
-        bne     @si
-        ldy     #10
-@edfc:  lda     (dir_ent),y
-        cmp     n_edfc,y
-        bne     @si
-        dey
-        bpl     @edfc
-        bmi     @otra
-@si:    clc
+@ok:    clc
 @fin:   rts
 
 ; Recorre la carpeta actual: cuenta las entradas y guarda dónde empieza cada bloque de 16. Acarreo = 1 si falla.
@@ -1186,7 +1162,7 @@ escanear:
         lsr
         lsr
         ora     tmp
-        cmp     #MAX_PAG
+        cmp     #160                     ; 2550 entradas como mucho: 255 páginas de 10 (paginas es un byte)
         bcs     @fin
         jsr     pos_pagina
         jsr     dir_guardar
@@ -1368,13 +1344,16 @@ leer_pagina:
         jmp     @ok
 @cero:  lda     #0
         sta     fila_c
-@ok:    lda     #FILAS + 1
+@ok:    lda     #0
         sta     filas_pend
-        lda     #0
         sta     fila_sub
         lda     #1
         sta     repintar
-        rts
+        lda     mando_on                ; con la pantalla ya en marcha, la página nueva se reparte y se pinta entera
+        beq     @fin                    ; (zh16.s; al arrancar la pinta principal tras componer ayuda y diagnóstico)
+        lda     #0
+        jmp     zh_pintar
+@fin:   rts
 
 ; dst = texto de la fila X (0 = cabecera)
 fila_dst:
@@ -1482,7 +1461,7 @@ nombre_en_fila:
         bne     @c
         lda     (src),y                 ; no cabe: «…» al final
         beq     @fin_nom
-        lda     #C_PUNTOS
+        lda     #3                      ; … (código simple de zh16.s)
         ldy     #ANCHO - 1
         sta     (dst),y
         ldy     #ANCHO
@@ -1654,24 +1633,18 @@ info_tick:
         beq     @cuenta
         lda     #0
         sta     info_borrar
-        sta     info_ocul
-@vac:   ldx     #FILA_INFO
+        ldx     #FILA_INFO
         jsr     fila_dst
         jsr     fila_blanca
         jmp     subir_info
 @cuenta:
-        lda     info_ocul               ; la información lleva 3 s (180 fotogramas) a la vista: se borra
-        beq     @cnt2
-        dec     info_ocul
-        beq     @vac
-        rts
-@cnt2:  lda     info_cnt
+        lda     info_cnt
         beq     @fin
         dec     info_cnt
         bne     @fin
         jmp     mostrar_info
 @mov:   lda     #0
-        sta     esc_act                 ; (y el nombre deja de desplazarse; info_ocul se pone a 0 al vaciar la fila: info_borrar)
+        sta     esc_act                 ; (y el nombre deja de desplazarse)
         jsr     quitar_ayuda            ; el error (y su ayuda) se van al mover el cursor
         lda     pagina
         sta     info_pag
@@ -1698,9 +1671,7 @@ mostrar_info:
         lda     filas_dir,x
         bne     @nada                   ; carpeta: nada más
         jsr     info_de_ent
-@nada:  lda     #180
-        sta     info_ocul
-        jmp     subir_info
+@nada:  jmp     subir_info
 
 ; Escribe en (dst), desde la columna 0, la información del archivo de la entrada dir_ent (la fila ya en blanco).
 info_de_ent:
@@ -1794,18 +1765,12 @@ info_de_ent:
 @fin:   rts
 
 ; Un NSF: su título (el de la cabecera; las demás comprobaciones, al lanzarlo).
-; Un NSFe lo lleva en un bloque que puede estar en cualquier sitio: «NSFE».
 info_nsf:
-        ldy     #0
         lda     #<(sector + $0E)
-        ldx     sector+3
-        cpx     #'E'
-        bne     :+
-        sty     sector+4                ; (detrás de las cuatro letras)
-        lda     #<sector
-:       sta     src
-        lda     #>sector
+        sta     src
+        lda     #>(sector + $0E)
         sta     src+1
+        ldy     #0
         jmp     copia_src
 
 ; «Disco FDS  2 caras  SMB r0» (el código y la revisión del bloque 1, si el código son letras o cifras).
@@ -1866,9 +1831,19 @@ info_fds:
         jsr     dec16
 @fin:   rts
 
-; Marca la fila de información (filas_txt 21) para subirla.
+; Marca la fila de información para subirla; si trae glifos que no están en el reparto actual (un error poco común, el
+; título de un NSF...), se repinta el menú entero a 16 px para repartir otra vez (un parpadeo, zh16.s: zh_cabe_fila).
 subir_info:
         lda     #FILA_INFO
+        jsr     zh_cabe_fila
+        bne     @marca
+        lda     #0
+        sta     filas_pend
+        jsr     zh_pintar
+        lda     #1
+        sta     repintar
+        rts
+@marca: lda     #FILA_INFO
 ; Marca la fila A de filas_txt (21: información, 22: ayuda) para subirla. Si ya hay filas pendientes (una página que
 ; se está subiendo), la cola se amplía hasta incluirla: así no se pierde ninguna.
 marca_fila:
@@ -2058,12 +2033,96 @@ ir_puesto:
         jmp     leer_pagina
 
 ; ------------------------------------------------------------------------------------------------ último juego
-; guardar_ultimo y cargar_ultimo están en el overlay 2 (eeprom.s; desde el 2026-12-12, para hacer sitio en la ROM del OS).
+; Guarda en el banco 8 (PRG-RAM con pila, detrás de la marca de partida) la ruta y el cursor del juego que se lanza.
+ULT = $6040
+guardar_ultimo:
+        jsr     banco_marca
+        ldx     #3
+@f:     lda     firma_ult,x
+        sta     ULT,x
+        dex
+        bpl     @f
+        lda     #$5A
+        sta     tmp
+        ldx     #0
+@r:     lda     ruta_n,x
+        sta     ULT+4,x
+        clc
+        adc     tmp
+        sta     tmp
+        inx
+        cpx     #RUTA_TAM
+        bne     @r
+        lda     sel_k                   ; el juego: su k en la carpeta
+        sta     ULT+4+RUTA_TAM
+        clc
+        adc     tmp
+        sta     tmp
+        lda     sel_k+1
+        sta     ULT+5+RUTA_TAM
+        clc
+        adc     tmp
+        sta     ULT+6+RUTA_TAM
+        rts
+
+; Al encender: si el banco 8 tiene un último juego válido y su carpeta sigue ahí, lo pone en la ruta y el cursor.
+cargar_ultimo:
+        jsr     banco_marca
+        ldx     #3
+@f:     lda     ULT,x
+        cmp     firma_ult,x
+        bne     @no
+        dex
+        bpl     @f
+        lda     #$5A
+        ldx     #0
+@s:     clc
+        adc     ULT+4,x
+        inx
+        cpx     #RUTA_TAM + 2
+        bne     @s
+        cmp     ULT+6+RUTA_TAM
+        bne     @no
+        lda     ULT+4                   ; profundidad
+        cmp     #PROF + 1
+        bcs     @no
+        ldx     #0
+@c:     lda     ULT+4,x
+        sta     ruta_n,x
+        inx
+        cpx     #RUTA_TAM
+        bne     @c
+        lda     ULT+4+RUTA_TAM
+        sta     cur_k
+        lda     ULT+5+RUTA_TAM
+        sta     cur_k+1
+        lda     #1
+        sta     cur_k_ok
+        lda     ruta_n                  ; la carpeta tiene que seguir siendo una carpeta: su primera entrada es «.»
+        beq     @si
+        jsr     abrir_actual
+        jsr     dir_siguiente
+        bcs     @raiz
+        ldy     #10
+@p:     lda     (dir_ent),y
+        cmp     n_punto,y
+        bne     @raiz
+        dey
+        bpl     @p
+        ldy     #11
+        lda     (dir_ent),y
+        and     #$10
+        beq     @raiz
+@si:    rts
+@raiz:  lda     #0
+        sta     ruta_n
+        sta     cur_k_ok
+@no:    rts
 
 ; ------------------------------------------------------------------------------------------------ opciones
-; Select+Start: la pantalla de opciones (opciones.s, el overlay 1) corre en el banco 8: ovl_cargar lo lee de la tarjeta y deja
+; Opciones: la pantalla de opciones (opciones.s, el overlay 1) corre en el banco 8: ovl_cargar lo lee de la tarjeta y deja
 ; el banco 8 en la ventana. Si no se puede (OS.BIN no encontrado o de otra compilación...), el mensaje L_SD con su código.
-OPC = $6120                     ; banco 8: "N8OP", +4 paso del FDS (0-8), +5 suma, +6 opciones, +7 suma + $A5, +8..+13 pasos de FDS, VRC6, VRC7, 5B, N163 y MMC5, +14 $5A + su suma, +15 RESET reinicia el juego (bit 0) y ocultar EDFC (bit 1), +16 suma + $A5, +23 idioma, +24 su suma con +7
+OPC = $6120                     ; banco 8: "N8OP", +4 paso del FDS (0-8), +5 suma, +6 opciones, +7 suma + $A5, +8..+13 pasos de FDS, VRC6, VRC7, 5B, N163 y MMC5, +14 $5A + su suma, +15 RESET reinicia el juego (0/1), +16 suma + $A5
 opciones:
         lda     #0
         sta     esc_act
@@ -2086,14 +2145,11 @@ opc_cargar:
         lda     #0
         sta     opc_bits
         sta     opc_rst
-        sta     opc_idi
         jsr     banco_marca
         ldx     #3
 @f:     lda     OPC,x
         cmp     firma_opc,x
-        beq     :+
-        rts
-:
+        bne     @no
         dex
         bpl     @f
         lda     OPC+4                   ; el paso del FDS (de la v1.0.0, el de todos los chips)
@@ -2126,8 +2182,8 @@ opc_cargar:
         sta     vol_reg,x
         dex
         bpl     @v
-@op:    lda     OPC+15                  ; RESET reinicia el juego (bit 0) y ocultar EDFC (bit 1), con su suma (un N8OP de antes: 0)
-        cmp     #4
+@op:    lda     OPC+15                  ; RESET reinicia el juego: 0 o 1 con su suma (un N8OP de antes: 0)
+        cmp     #2
         bcs     @o6
         tax
         adc     #$A5                    ; (acarreo = 0)
@@ -2140,23 +2196,8 @@ opc_cargar:
         cmp     OPC+7
         bne     @no
         lda     OPC+6
+        and     #%11001111              ; los bits 4-5 eran el idioma: TrashFW es solo en chino
         sta     opc_bits
-        lsr                             ; el idioma: en los bits 4-5 (los tres primeros: lo que escribía un OS de antes)
-        lsr
-        lsr
-        lsr
-        and     #3
-        cmp     #3
-        beq     :+
-        sta     opc_idi
-:       lda     OPC+23                  ; o en +23, si cuadra con +7 (un OS de antes que cambie las opciones lo invalida)
-        cmp     #IDIOMAS
-        bcs     @no
-        tax
-        adc     OPC+7                   ; (acarreo = 0)
-        cmp     OPC+24
-        bne     @no
-        stx     opc_idi
 @no:    rts
 
 ; NMI: lee el mando una vez por fotograma, como el v13 (puerto 1 y el de expansión de la Famicom: bits 0 y 1 de
@@ -2209,77 +2250,135 @@ nmi:    pha
         rti
 
 ; ------------------------------------------------------------------------------------------------ diagnóstico
-; Pinta, con la pantalla apagada (al arrancar y al volver de las opciones), lo que depende de las opciones y de la
-; tarjeta: la fila 3 (arranque y contadores), la 5 (la SD) y la 27 (el mando en vivo o la ayuda). Sin diagnóstico solo
-; queda la ayuda, y la fila de la SD si la tarjeta o la FAT fallaron (si no, no se sabría por qué la lista está vacía).
-pintar_fijos:
-        en      FILA_ARR
-        jsr     limpia_fila
-        en      FILA_SD
-        jsr     limpia_fila
-        en      FILA_AYUDA
-        jsr     limpia_fila
+; Compone la fila lógica del diagnóstico (filas_txt 13, tiles 28-29): con el diagnóstico encendido, «Load機: ...» y
+; la SD en una sola fila; apagado, solo el error de la SD si la tarjeta o la FAT fallaron (si no, no se sabría por qué
+; la lista está vacía). El mando en vivo va en la fila de la ayuda (compon_ayuda + valores_vivos).
+compon_diag:
+        ldx     #FILA_DIAG
+        jsr     fila_dst
+        jsr     fila_blanca
         lda     opc_bits
         and     #1
         bne     @diag
         lda     sd_bien
-        bne     @ayuda
-        jsr     fila_sd
-@ayuda: en      FILA_AYUDA
-        ldx     #T_AYUDA
-        jsr     txt_ptr
-        jmp     cadena
-@diag:  jsr     fila_arr
-        en      FILA_MANDO              ; el rótulo del mando; los botones los escribe valores_vivos desde la columna siguiente
-        ldx     #T_MANDO
-        jsr     txt_ptr
-        jsr     cadena
-        tya
-        sec                             ; (Y = letras del rótulo: la columna de los botones es la que sigue a un espacio)
-        adc     #<FILA_MANDO
-        sta     mando_lo
-        jmp     fila_sd
+        bne     @fin
+        ldy     #0
+        jmp     compon_sd
+@diag:  ldx     #T_ARR
+        jsr     txt_src
+        ldy     #0
+        jsr     copia_src
+        lda     tipo_arranque           ; frio, reset y vuelta van seguidos en la tabla
+        asl
+        clc
+        adc     #T_FRIO
+        tax
+        jsr     txt_src
+        jsr     copia_src
+        lda     #' '
+        sta     (dst),y
+        iny
+        sta     (dst),y
+        iny
+        jsr     compon_sd
+        ldy     #24                     ; los contadores, en hexadecimal, al final de la fila
+        lda     arranques
+        jsr     hex_dst
+        lda     resets
+        jsr     hex_dst
+        lda     vueltas
+        jmp     hex_dst
+@fin:   rts
 
-; ANCHO espacios desde la dirección de la PPU en A:X (ya puesta con `en`).
-limpia_fila:
-        ldx     #ANCHO
-@b:     jsr     espacio
-        dex
-        bne     @b
-        rts
-
-; «SD: SDHC FAT32 cluster 40» o «SD: error 01 R1=82» (cluster y error en el idioma de la ranura).
-fila_sd:
-        en      FILA_SD
-        escribe t_sd
+; «SD: SDHC FAT32 區塊 40» o «SD: 錯誤 01 R1=82» en (dst) desde la columna Y.
+compon_sd:
+        lda     #<t_sd
+        sta     src
+        lda     #>t_sd
+        sta     src+1
+        jsr     copia_src
         lda     sd_bien
         beq     @error
         lda     sd_sdhc
         beq     @sdsc
-        escribe t_sdhc
-        jmp     @fat
-@sdsc:  escribe t_sdsc
-@fat:   lda     fat_tipo
+        lda     #<t_sdhc
+        sta     src
+        lda     #>t_sdhc
+        bne     @tipo
+@sdsc:  lda     #<t_sdsc
+        sta     src
+        lda     #>t_sdsc
+@tipo:  sta     src+1
+        jsr     copia_src
+        lda     fat_tipo
         cmp     #32
         beq     @f32
-        escribe t_fat16
-        jmp     @spc
-@f32:   escribe t_fat32
-@spc:   ldx     #T_CLUSTER
-        jsr     txt_ptr
-        jsr     cadena
-        jsr     espacio
+        lda     #<t_fat16
+        sta     src
+        lda     #>t_fat16
+        bne     @fat
+@f32:   lda     #<t_fat32
+        sta     src
+        lda     #>t_fat32
+@fat:   sta     src+1
+        jsr     copia_src
+        ldx     #T_CLUSTER
+        jsr     txt_src
+        jsr     copia_src
+        lda     #' '
+        sta     (dst),y
+        iny
         lda     fat_spc
-        jmp     hex
+        jmp     hex_dst
 @error: ldx     #T_ERROR
-        jsr     txt_ptr
-        jsr     cadena
-        jsr     espacio
+        jsr     txt_src
+        jsr     copia_src
+        lda     #' '
+        sta     (dst),y
+        iny
         lda     diag_err
-        jsr     hex
-        escribe t_r1
+        jsr     hex_dst
+        lda     #<t_r1
+        sta     src
+        lda     #>t_r1
+        sta     src+1
+        jsr     copia_src
         lda     sd_r1
-        jmp     hex
+        jmp     hex_dst
+
+; Compatibilidad: las pantallas de fase 2 (gg.s) llaman a pintar_fijos al volver; ahora solo recompone el diagnóstico
+; (quien vuelve repinta el menú con zh_pintar).
+pintar_fijos:
+        jmp     compon_diag
+
+; El mando en vivo en la fila de la ayuda: «手掣: A B - - ...» (diagnóstico; valores_vivos se llama cada fotograma).
+valores_vivos:
+        ldx     #FILA_AYU
+        jsr     fila_dst
+        ldx     #T_MANDO
+        jsr     txt_src
+        ldy     #0
+        jsr     copia_src
+        lda     #' '
+        sta     (dst),y
+        iny
+        lda     botones
+        sta     tmp
+        ldx     #0
+@m:     asl     tmp
+        lda     #'-'
+        bcc     @no
+        lda     letras_mando,x
+@no:    sta     (dst),y
+        iny
+        lda     #' '
+        sta     (dst),y
+        iny
+        inx
+        cpx     #8
+        bne     @m
+        lda     #FILA_AYU
+        jmp     marca_fila
 
 ; ------------------------------------------------------------------------------------------------ rutinas
 sin_scroll:
@@ -2336,22 +2435,32 @@ cadena:
 ; la ranura 2 de overlays (OVL_FUENTE, eeprom.s) y los sube fuente_alta una vez montada la tarjeta; sin ellos esos tiles
 ; quedan vacíos. Pantalla apagada.
 subir_fuente:
-        lda     #0                      ; REG_CHR = 0 (tras copiar una CHR puede quedar en otro banco)
+        lda     #0
+        jsr     sf_triple               ; bancos 127/0/1: el menú a 16 px (zh16.s reparte encima)
+        lda     #3
+        jsr     sf_triple               ; bancos 2/3/4: la fuente 8px de las pantallas de fase 2 (con REG_CHR = 3),
+        lda     #0                      ; para que el reparto de tiles del menú no las deje sin letras
+        jmp     reg_chr
+; A = valor de REG_CHR del triple: sube las tres copias (tabla $0000 plano 0, $1000 plano 1 y $1000 los dos planos
+; en el banco siguiente, con REG_CHR + 1) y deja REG_CHR como estaba.
+sf_triple:
+        sta     tmp3
         jsr     reg_chr
-        lda     #0                      ; (reg_chr deja Z = 0: sf_tabla lo mira)
+        lda     #0
         jsr     sf_tabla
         lda     #1
         jsr     sf_tabla
-        lda     #1                      ; la tercera copia (color 3: los dos planos) en el banco siguiente: con REG_CHR = 1
-        jsr     reg_chr                 ; la tabla $1000 es ese banco
+        lda     tmp3
+        clc
+        adc     #1
+        jsr     reg_chr
         lda     #2
         jsr     sf_tabla
-        lda     #0
+        lda     tmp3
+        jmp     reg_chr
 reg_chr:
         ldx     #REG_CHR
-        stx     REG_SEL
-        sta     REG_DAT
-        rts
+        jmp     fila_reg
 sf_tabla:
         sta     tmp2                    ; 0 = tabla $0000 (plano 0), 1 = tabla $1000 (plano 1), 2 = $1000 (los dos planos)
         beq     :+
@@ -2414,7 +2523,55 @@ sf_ceros:
         bne     @c
         rts
 
-; La paleta entera con el tema guardado (bits 2-3 de opc_bits): las 8 paletas (fondo y sprites) iguales.
+; Los glifos $80-$FF desde la ranura 2 de overlays (la lee de la tarjeta; sin tarjeta o sin OS.BIN válido no se sube nada y
+; el OS sigue sin ellos). Con la pantalla apagada, tras ovl_localizar.
+fuente_alta:
+        lda     #OVL_EEP
+        jsr     ovl_cargar
+        bcc     @ok
+        lda     #0                      ; (sin mensaje: que el error del overlay no quede como error de la tarjeta)
+        sta     fat_error
+        sta     pt_err
+        rts
+@ok:    lda     #0
+        jsr     @triple
+        lda     #3
+        jsr     @triple
+        lda     #0
+        jmp     reg_chr
+@triple:
+        sta     tmp3
+        jsr     reg_chr
+        lda     #0
+        jsr     @tabla
+        lda     #1
+        jsr     @tabla
+        lda     tmp3
+        clc
+        adc     #1
+        jsr     reg_chr
+        lda     #2
+        jsr     @tabla
+        lda     tmp3
+        jmp     reg_chr
+@tabla: sta     tmp2
+        lda     #$08                    ; el tile $80 de la tabla: $0800 o $1800
+        ldy     tmp2
+        beq     :+
+        lda     #$18
+:       ldx     #0
+        jsr     ppu_dir
+        lda     #<OVL_FUENTE
+        sta     ptr
+        lda     #>OVL_FUENTE
+        sta     ptr+1
+        ldx     #128
+        jmp     sf_tiles
+
+; La paleta entera con el tema guardado (bits 2-3 de opc_bits). Fondo: paleta 0 = el tema (fondo, texto, elegido,
+; información); paleta 1 = cabecera e información a 16 px (fondo, información, elegido, texto: el texto chino va en el
+; color 1 y la fila elegida, en el 2, como siempre); paleta 2 = ayuda y diagnóstico (fondo, gris, elegido, información);
+; paleta 3 y sprites = el tema (las pantallas 8px usan la 0 con los atributos a cero).
 paleta:
         lda     #$3F
         ldx     #$00
@@ -2422,25 +2579,47 @@ paleta:
         lda     opc_bits
         and     #%1100                  ; 4 bytes por tema
         sta     tmp
-        ldx     #8
-@g:     ldy     tmp
+        ldx     #4                      ; paletas de fondo 0-3 (se escriben al revés: 3, 2, 1, 0 no vale, ver abajo)
+        jsr     @tema                   ; paleta 0: el tema
+        ldy     tmp                     ; paleta 1: fondo, información, elegido, texto
+        lda     temas,y
+        sta     PPUDATA
+        lda     temas+3,y
+        sta     PPUDATA
+        lda     temas+2,y
+        sta     PPUDATA
+        lda     temas+1,y
+        sta     PPUDATA
+        ldy     tmp                     ; paleta 2: fondo, gris, elegido, información
+        lda     temas,y
+        sta     PPUDATA
+        lda     #$10
+        sta     PPUDATA
+        lda     temas+2,y
+        sta     PPUDATA
+        lda     temas+3,y
+        sta     PPUDATA
+        ldx     #5                      ; paleta 3 y las 4 de sprites: el tema
+@g:     jsr     @tema
+        dex
+        bne     @g
+        rts
+@tema:  ldy     tmp
         lda     temas,y
         sta     PPUDATA
         lda     temas+1,y
         sta     PPUDATA
         lda     temas+2,y
         sta     PPUDATA
-        lda     temas+3,y               ; el color 3: la línea de información
+        lda     temas+3,y
         sta     PPUDATA
-        dex
-        bne     @g
         rts
 
 borrar_pantalla:
         lda     #$20
         ldx     #$00
         jsr     ppu_dir
-        lda     #' '
+        lda     #0                      ; tile 0 = blanco (a 16 px el espacio no es un tile fijo)
         ldx     #0
         ldy     #4                      ; 1024 bytes: 960 de tiles + 64 de atributos (ver abajo)
 @b:     sta     PPUDATA
@@ -2488,74 +2667,18 @@ textos_fijos:
         jmp     @r
 @fin:   rts
 
-; Fila 3: «Boot: power-on» y, en las columnas 25-30, los contadores (entradas, resets y vueltas) en hexadecimal.
-fila_arr:
-        en      FILA_ARR
-        ldx     #T_ARR
-        jsr     txt_ptr
-        jsr     cadena
-        jsr     espacio
-        lda     tipo_arranque           ; frio, reset y vuelta van seguidos en la tabla
-        asl
-        clc
-        adc     #T_FRIO
-        tax
-        jsr     txt_ptr
-        jsr     cadena
-        en      FILA_ARR + 24
-        lda     arranques
-        jsr     hex
-        lda     resets
-        jsr     hex
-        lda     vueltas
-        jmp     hex
-
-valores_vivos:
-        lda     #>FILA_MANDO
-        ldx     mando_lo
-        jsr     ppu_dir
-        lda     botones
-        sta     tmp
-        ldx     #0
-@m:     asl     tmp
-        lda     #'-'
-        bcc     @no
-        lda     letras_mando,x
-@no:    sta     PPUDATA
-        lda     #' '
-        sta     PPUDATA
-        inx
-        cpx     #8
-        bne     @m
-        rts
-
 ; ------------------------------------------------------------------------------------------------ datos
         .segment "RODATA"
 
 ; Pantalla (nametable 0), todo desde la columna 1 (30 columnas: 1-30):
 ;   2 título   3 arranque y contadores (diagnóstico)   4 cabecera: carpeta y página   5 SD (diagnóstico)
 ;   6-25 la lista (20 filas)   26 información del juego y mensajes   27 ayuda (o el mando en vivo, con diagnóstico)
-NT = $2000
-FILA_TIT   = NT + 2 * 32 + 1
-FILA_ARR   = NT + 3 * 32 + 1
-FILA_RUTA  = NT + 4 * 32 + 1
-FILA_SD    = NT + 5 * 32 + 1
-FILA_LISTA = NT + 6 * 32 + 1
-FILA_MSJ   = NT + 26 * 32 + 1
-FILA_AYUDA = NT + 27 * 32 + 1
-FILA_MANDO = NT + 27 * 32 + 1
 
 .macro texto dir, cad
         .byte   >(dir), <(dir)
         .byte   cad, 0
 .endmacro
 
-textos:
-        texto   FILA_TIT,           {"OpenFirmware N8 v", VERSION_OS}
-.if BETA_OS
-        texto   FILA_TIT - 32,      "(BETA TEST)"   ; versión privada de pruebas (make BETA=1)
-.endif
-        .byte   $FF
 
 t_sd:       .byte "SD: ", 0
 t_sdhc:     .byte "SDHC ", 0
@@ -2565,29 +2688,16 @@ t_fat32:    .byte "FAT32 ", 0
 t_r1:       .byte " R1=", 0
 t_mapper:   .byte "Mapper ", 0
 t_ram:      .byte "RAM", 0
+firma_ult:  .byte "N8UL"
 firma_opc:  .byte "N8OP"
 
-; fila de texto (0 = cabecera) -> dónde va en la pantalla y dónde está en filas_txt
-sub_lo:
-        .byte   <FILA_RUTA
-        .repeat FILAS, i
-        .byte   <(FILA_LISTA + 32 * i)
-        .endrepeat
-        .byte   <FILA_MSJ
-        .byte   <FILA_AYUDA
-sub_hi:
-        .byte   >FILA_RUTA
-        .repeat FILAS, i
-        .byte   >(FILA_LISTA + 32 * i)
-        .endrepeat
-        .byte   >FILA_MSJ
-        .byte   >FILA_AYUDA
+; fila lógica (0 = cabecera) -> dónde está en filas_txt
 txt_lo:
-        .repeat FILAS + 3, i
+        .repeat FILAS + 4, i
         .byte   <(filas_txt + ANCHO * i)
         .endrepeat
 txt_hi:
-        .repeat FILAS + 3, i
+        .repeat FILAS + 4, i
         .byte   >(filas_txt + ANCHO * i)
         .endrepeat
 nom_desp:
@@ -2596,6 +2706,7 @@ nom_desp:
         .endrepeat
 pot10:  .byte   1, 10, 100, 1000 & $FF
 pot10_hi: .byte 0, 0, 0, 1000 >> 8
+n_punto: .byte  ".          "
 
 ; mensajes del lanzador (L_* de lanzar.s): sus textos y ayudas están en el bloque de idioma (textos.json: m1-m27, a1-a27)
 M_PROF = 9

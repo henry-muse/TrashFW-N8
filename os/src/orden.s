@@ -8,13 +8,11 @@
 ;
 ; Clave: byte 0 = 0 para las carpetas y 1 para los archivos (carpetas primero); bytes 1-31 = el nombre que se ve,
 ; con las minúsculas en mayúsculas, los acentos sin acento y la ñ entre la n y la o; relleno a cero (los nombres
-; cortos van antes: «Final Fantasy» < «Final Fantasy II»); los números, en orden natural (1, 2, 10: ver orden_clave). Si
-; dos claves son iguales manda el orden de la FAT.
+; cortos van antes: «Final Fantasy» < «Final Fantasy II»). Si dos claves son iguales manda el orden de la FAT.
 ;
 ; Además, antes de leer cada entrada se guarda la posición del recorrido (12 bytes de fat.s: dir_guardar) en los
 ; bancos 9-11 (682 por banco): así cada fila de una página ordenada se lee directamente, con una o dos lecturas de
-; la SD, sin volver a recorrer la página de 16 en el orden de la FAT (3 x 682 = 2046 posiciones; el máximo, ORD_MAX, lo
-; pone el tamaño del índice).
+; la SD, sin volver a recorrer la página de 16 en el orden de la FAT. Por eso el máximo es 3 x 682 = 2046.
 ;
 ; El orden queda en ord_idx (2 bytes por entrada, en la imagen del OS): ord_idx[i] = k de la entrada que va en el
 ; puesto i. Se ordena con heapsort (sin memoria extra, n log n comparaciones).
@@ -39,12 +37,11 @@
 
 REG_RAM = 129
 VENT    = $6000
-ORD_MAX = 1920                  ; índice de $F00 bytes (n8os.cfg: TRAB); caben 2048 claves y 2046 posiciones
+ORD_MAX = 1792                  ; claves: 7 bancos de 256 (el banco 7 es de los glifos chinos, zh16.s); posiciones: 3 bancos de 682
 POS_BANCO = 9
 POS_N   = 682                   ; posiciones de 12 bytes por banco de 8 KiB
 CLAVE   = 32
 
-        .import cp_tabla, idioma_cargado
         .segment "ZEROPAGE"
 ord_src:    .res 2              ; nombre (códigos de la fuente, terminado en 0)
 ord_k:      .res 2
@@ -77,10 +74,10 @@ orden_ini:
         inc     ord_on
 @no:    rts
 
-; op = clave de la entrada ord_k en la ventana (y el banco puesto). Acarreo = 1 si k >= 2048 (8 bancos).
+; op = clave de la entrada ord_k en la ventana (y el banco puesto). Acarreo = 1 si k >= 1792 (7 bancos).
 clave_ptr:
         lda     ord_k+1
-        cmp     #8
+        cmp     #7
         bcs     @fuera
         jsr     banco_k                 ; A = banco
         lda     ord_k
@@ -101,7 +98,7 @@ clave_ptr:
         clc
 @fuera: rts
 
-; Pone en la ventana el banco de la clave ord_k (k / 256: 0-7).
+; Pone en la ventana el banco de la clave ord_k (k / 256: 0-6).
 banco_k:
         lda     #REG_RAM
         sta     REG_SEL
@@ -111,85 +108,30 @@ banco_k:
         sta     REG_SEL
         rts
 
-; Guarda la clave de la entrada ord_k: A = 0 carpeta / 1 archivo, nombre en (ord_src). Orden natural de los números:
-; cada racha de cifras se guarda como su número de cifras ('1'-'9') seguido de las cifras sin ceros a la izquierda, así
-; «2» ('1','2') va antes que «10» ('2','1','0') y «007» queda como «7» (con claves iguales manda el orden de la FAT).
+; Guarda la clave de la entrada ord_k: A = 0 carpeta / 1 archivo, nombre en (ord_src).
 orden_clave:
         ldx     ord_on
-        bne     :+
-        rts
-:       pha
+        beq     @fin
+        pha
         jsr     clave_ptr
         pla
-        bcc     :+
-        rts
-:       ldy     #0
-        sta     (op),y
-        sty     o_s
-        iny
-        sty     o_d
-@c:     ldy     o_s
-        lda     (ord_src),y
-        beq     @cero
-        cmp     #'0'
-        bcc     @letra
-        cmp     #'9' + 1
-        bcs     @letra
-        ; racha de cifras: sin los ceros de la izquierda (salvo el último), número de cifras y luego las cifras
-@z:     lda     (ord_src),y
-        cmp     #'0'
-        bne     @sig
-        iny
-        lda     (ord_src),y
-        cmp     #'0'
-        bcc     @ult
-        cmp     #'9' + 1
-        bcc     @z                      ; sigue otra cifra: el cero era de la izquierda
-@ult:   dey                             ; el cero es la última cifra: se queda
-@sig:   sty     o_s
-        ldx     #0
-@n:     lda     (ord_src),y
-        cmp     #'0'
-        bcc     @nf
-        cmp     #'9' + 1
-        bcs     @nf
-        inx
-        iny
-        bne     @n
-@nf:    txa
-        cmp     #10
-        bcc     :+
-        lda     #9                      ; 10 cifras o más: como 9 (no hay nombres así)
-:       ora     #'0'
-        jsr     poner
-@d:     ldy     o_s
-        lda     (ord_src),y
-        cmp     #'0'
-        bcc     @c
-        cmp     #'9' + 1
-        bcs     @c
-        jsr     poner
-        inc     o_s
-        jmp     @d
-@letra: jsr     plegar
-        jsr     poner
-        inc     o_s
-        jmp     @c
-@cero:  ldy     o_d                     ; relleno a cero (A = 0)
-@z0:    cpy     #CLAVE
         bcs     @fin
+        ldy     #0
         sta     (op),y
+@c:     lda     (ord_src),y
+        beq     @cero
+        jsr     plegar
         iny
-        bne     @z0
-@fin:   rts
-
-; A -> byte o_d de la clave (si cabe). Usa Y; no toca X.
-poner:  ldy     o_d
-        cpy     #CLAVE
-        bcs     :+
         sta     (op),y
-        inc     o_d
-:       rts
+        cpy     #CLAVE - 1
+        bne     @c
+        rts
+@cero:  iny
+@z:     sta     (op),y                  ; A = 0
+        iny
+        cpy     #CLAVE
+        bne     @z
+@fin:   rts
 
 ; Carácter de la fuente -> carácter de la clave. No toca X ni Y.
 plegar: cmp     #'a'
@@ -197,21 +139,7 @@ plegar: cmp     #'a'
         cmp     #'z' + 1
         bcs     @mayus
         and     #$DF                    ; a-z -> A-Z
-@mayus: cmp     #$80
-        bcc     @asc
-        sty     op_y
-        ldy     cp_tabla + 1            ; con la fuente rusa, $C0-$FF son А-я: solo pasar a mayúscula
-        bne     @ruso
-        ldy     idioma_cargado          ; con la polaca, sus letras están entre los signos
-        cpy     #IDI_POLACO
-        bne     @lat
-        ldy     #PL_N - 1
-@p:     cmp     pl_cod,y
-        beq     @pl
-        dey
-        bpl     @p
-@lat:   ldy     op_y
-        cmp     #$C0                    ; $C0-$FF (Latin-1): letras con acento -> la letra sin acento (tabla)
+@mayus: cmp     #$C0                    ; $C0-$FF (Latin-1): letras con acento -> la letra sin acento (tabla)
         bcc     @asc
         sty     op_y
         tay
@@ -219,24 +147,6 @@ plegar: cmp     #'a'
         ldy     op_y
         cmp     #'N' + $80              ; marca de la ñ
         beq     @enie
-        bne     @asc
-@pl:    tya
-        and     #7
-        tay
-        lda     pl_let,y
-        ldy     op_y
-        jmp     @asc
-@ruso:  ldy     op_y
-        cmp     #$A8                    ; Ё, ё: con la Е
-        beq     @io
-        cmp     #$B8
-        beq     @io
-        cmp     #$E0
-        bcc     @ya
-        and     #$DF
-        rts
-@io:    lda     #$C5
-        rts
 @asc:   cmp     #'O'                    ; O-Z (y [\]^_`) un puesto más arriba: la ñ va entre N y O
         bcc     @ya
         cmp     #'`' + 1
@@ -675,21 +585,12 @@ orden_letra:
         sta     op_y
         iny
         lda     (op),y
-        cmp     #'0'                    ; los que empiezan por un número ('1'-'9': número de cifras), un solo grupo
-        bcc     :+
-        cmp     #'9' + 1
-        bcs     :+
-        lda     #'0'
-:       ora     op_y                    ; bit 7 = archivo
+        ora     op_y                    ; bit 7 = archivo
         rts
 
         .segment "RODATA"
 ; $C0-$FF de la fuente (Latin-1): cada letra con acento, la letra sin acento (la ñ lleva la marca N + $80; Ø y ø, O; Æ, Ð, Þ, ß, ×
 ; y ÷ se quedan como están: caen detrás de la Z)
-PL_N = 16                       ; ĄĆĘŁŃŚŹŻ y las minúsculas: sus códigos están seguidos en la tabla de nombres de la fuente polaca, desde la 21
-pl_cod = cp_tabla + 2 + 2 * CP_MAX + 21     ; (fuente.py: PL_INI)
-pl_let: .byte   "ACELNSZZ"
-        .export sin_acento
 sin_acento:
         .byte   'A', 'A', 'A', 'A', 'A', 'A', $C6, 'C', 'E', 'E', 'E', 'E', 'I', 'I', 'I', 'I'
         .byte   $D0, 'N' + $80, 'O', 'O', 'O', 'O', 'O', $D7, 'O', 'U', 'U', 'U', 'U', 'Y', $DE, $DF
@@ -698,5 +599,3 @@ sin_acento:
 
         .segment "GRANDE"
 op_y:       .res 1
-o_s:        .res 1              ; orden_clave: índice en el nombre
-o_d:        .res 1              ; orden_clave: índice en la clave

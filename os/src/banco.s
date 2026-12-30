@@ -23,7 +23,7 @@
         .include "os.inc"
 
         .export banco
-        .import principal, ppu_dir, cadena, info_de_ent, dec16, fila_blanca, copia_src, txt_src
+        .import principal, ppu_dir, cadena, info_de_ent, dec16, fila_blanca, copia_src, txt_src, reg_chr, borrar_pantalla
         .importzp ptr, dst, src, botones, nmis, mando_on, w16
         .import dir_abrir_raiz, dir_buscar, dir_abrir, dir_siguiente, ent_clus
         .import arch_abrir, arch_leer, arch_avanzar, arch_tam, sector, lfn_val, ucs_a_fuente, lfn_lo
@@ -591,6 +591,9 @@ pantalla:
         lda     #0
         sta     mando_on
         sta     PPUMASK
+        lda     #3                      ; la fuente 8px (bancos CHR 2/3/4); el modo banco sigue en español a 8 px (fase 1)
+        jsr     reg_chr
+        jsr     borrar_pantalla          ; blanco y atributos a cero
         lda     #$80
         sta     PPUCTRL
         jsr     leer_lista
@@ -842,7 +845,10 @@ texto_ppu:
         jsr     ppu_dir
         ldy     #0
 @c:     lda     bk_texto,y
-        sta     PPUDATA
+        cmp     #$A0                    ; la codificación china del menú no se ve a 8 px: «?» (fase 1)
+        bcc     :+
+        lda     #'?'
+:       sta     PPUDATA
         iny
         cpy     #B_ANCHO
         bne     @c
