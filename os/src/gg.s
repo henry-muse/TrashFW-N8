@@ -55,12 +55,12 @@
         .setcpu "6502"
         .include "os.inc"
 
-        .import abrir_edfc, dir_buscar, dir_siguiente, dir_abrir, arch_abrir, arch_avanzar, arch_lba, arch_tam
-        .import lfn_val, igual_largo, igual_corto, pt_lfn, pt_corto, pt_nom, pt_len, l_prg16
+        .import abrir_edfc, dir_buscar, dir_siguiente, dir_abrir, arch_abrir, arch_avanzar, arch_lba, arch_tam, arch_leer, arch_ini, arch_reabrir, sector, leer_cabecera
+        .import lfn_val, igual_largo, igual_corto, pt_lfn, pt_corto, pt_nom, pt_len, l_prg16, l_chr8, l_cfg
         .import sd_leer_sector
-        .import opc_bits, ppu_dir, espacio, sin_scroll, repetir, subir_filas, reencender, pintar_fijos, compon_ayuda
-        .import fila_roja, fila_info, reg_chr, borrar_pantalla, zh_pintar, compon_diag, fila_dst, fila_blanca
-        .importzp dst
+        .import opc_bits, espacio, sin_scroll, repetir, reencender, compon_ayuda
+        .import fila_roja, fila_info, zh_pintar, zh_prepara, zh_escribe, zh_espera_vb, compon_diag, fila_dst, fila_blanca, copia_src
+        .importzp dst, src
         .importzp sd_lba, sd_ptr, nombre, dir_ent
         .importzp ptr, nmis, botones, antes, nuevos, fila_sub, filas_pend, sel_ant
 
@@ -73,7 +73,6 @@ MAX_COD  = 32
 MAX_TRU  = 16
 MAX_ARCH = 2048
 NT       = $2000
-FILA_L0  = 6                    ; la fila de la pantalla del primer truco
 ; g_modo
 MODO_APLICA   = 0               ; lanzando: aplica los códigos de los trucos activados
 MODO_LISTA    = 1               ; pantalla de trucos: pinta una fila por truco
@@ -120,9 +119,15 @@ g_e:        .res 1              ; fin del nombre en la línea
 g_w:        .res 1              ; columnas del nombre (15 con resultado, 26 sin él)
 g_w1:       .res 1              ; g_w - 1 (la del «…»)
 g_rt:       .res 1              ; el texto del resultado de la fila (1-3), 0 = sin resultado
-g_ioff:     .res 1              ; desplazamiento de los textos del idioma en gtab
 g_num:      .res 1
+g_pag:      .res 1              ; página de 10 trucos en pantalla (fase 2)
 g_pa:       .res 2              ; dirección de la PPU de una fila del aviso
+fx_crc:     .res 4              ; CRC32 de los 2 KiB primeros de la PRG (fix_aplicar)
+fx_n:       .res 1              ; entradas de FIX.BIN
+fx_i:       .res 1
+fx_hecho:   .res 1              ; 1 = fx_crc ya calculado
+fx_ini:     .res 4              ; primer clúster del juego (fx_aviso)
+fx_tr:      .res 1              ; 1 = la ROM lleva trainer
 
         .segment "GGOVL"
         ovl_cabecera OVL_GG
@@ -147,16 +152,19 @@ g_pa:       .res 2              ; dirección de la PPU de una fila del aviso
 
 ; Con la PRG ya en la SRAM: aplica los trucos activados del juego y deja el resultado en N8GG.
 gg_aplicar:
+        jsr     fix_aplicar             ; corrección de mirroring (EDFC/FIX.BIN), antes que los trucos
+        lda     opc_bits                ; trucos en «No»: solo la corrección, registro N8GG inválido
+        bpl     @sin
+        lda     #0
+        ldx     #18
+@z:     sta     REG,x                   ; +0..+18
+        dex
+        bpl     @z
         ldx     #3
 @f:     lda     firma,x
         sta     REG,x
         dex
         bpl     @f
-        lda     #0
-        ldx     #14
-@z:     sta     REG + 4,x               ; +4..+18
-        dex
-        bpl     @z
         sta     g_modo                  ; MODO_APLICA
         sta     g_ntr
         jsr     clave
@@ -170,15 +178,384 @@ gg_aplicar:
         lda     g_ntr
         sta     REG + 13
         lda     #$5A
+        ldx     #3
         clc
-        adc     REG + 4
-        adc     REG + 5
-        adc     REG + 6
-        adc     REG + 7
+@sum:   adc     REG + 4,x
+        dex
+        bpl     @sum
         sta     REG + 8
         jsr     suma_reg
         sta     REG + 18
+@sin:   rts
+
+; ---------------------------------------------------------------------------------------------- FIX.BIN
+; Corrección de mirroring para dumps limpios con el bit 0 de la cabecera mal (56 juegos; herramientas/gen_fix.py).
+; EDFC/FIX.BIN: "N8FX", versión 1, nº de entradas, suma de las entradas, 0; cada entrada 8 bytes: CRC32 de los
+; 2 KiB primeros de la PRG, guarda (l_prg16, l_chr8, l_cfg original) y corrección (bit 7 = hay mirroring,
+; bit 0 = valor destino). Sin archivo o con cualquier fallo: no se toca nada. La guarda lleva el l_cfg con el
+; mirroring mal, así que una copia ya corregida a mano no casa y no se vuelve a invertir.
+fix_aplicar:
+        jsr     fx_leer_tabla
+        bcs     @fin
+        jsr     fx_nombre_buf           ; A = 0
+        sta     fx_i
+        sta     fx_hecho
+@e:     jsr     fx_guarda
+        bne     @sig
+        lda     fx_hecho                ; solo se suma la PRG si la guarda casa
+        bne     @cmp
+        jsr     fx_crc32
+        inc     fx_hecho
+@cmp:   jsr     fx_casa
+        bne     @sig
+        ldy     #7                      ; casa: aplicar la corrección
+        lda     (nombre),y
+        bpl     @fin                    ; bit 7 = 0: sin corrección de mirroring
+        and     #1
+        sta     g_t
+        lda     l_cfg
+        and     #$FE
+        ora     g_t
+        sta     l_cfg
         rts
+@sig:   jsr     fx_sig
+        inc     fx_i
+        lda     fx_i
+        cmp     fx_n
+        beq     @fin
+        jmp     @e
+@fin:   rts
+
+; Lee EDFC/FIX.BIN, lo valida y lo deja en BUF (fx_n entradas). Acarreo = 1 si no está o no vale.
+fx_leer_tabla:
+        jsr     abrir_edfc
+        bcs     @mal
+        lda     #<n_fix
+        sta     nombre
+        lda     #>n_fix
+        sta     nombre + 1
+        jsr     dir_buscar
+        bcs     @mal
+        jsr     arch_abrir
+        jsr     arch_leer
+        bcs     @mal
+        ldx     #4                      ; "N8FX" + versión 1
+@m:     lda     sector,x
+        cmp     fx_magic,x
+        bne     @mal
+        dex
+        bpl     @m
+        lda     sector + 5
+        beq     @mal
+        cmp     #61                     ; 8 + 60 x 8 <= 512
+        bcs     @mal
+        sta     fx_n
+        ldx     #0                      ; a BUF: `sector` lo pisa la cabecera del juego
+@cp:    lda     sector,x
+        sta     BUF,x
+        lda     sector + 256,x
+        sta     BUF + 256,x
+        inx
+        bne     @cp
+        jsr     fx_nombre_buf           ; A = 0
+        sta     g_t                     ; suma de las entradas
+        ldx     fx_n
+@cl:    ldy     #7
+@cb:    lda     (nombre),y
+        clc
+        adc     g_t
+        sta     g_t
+        dey
+        bpl     @cb
+        jsr     fx_sig
+        dex
+        bne     @cl
+        lda     g_t
+        cmp     BUF + 6
+        bne     @mal
+        clc
+        rts
+@mal:   sec
+        rts
+
+; Z = 1 si la guarda de la entrada (nombre) casa con l_prg16/l_chr8/l_cfg.
+fx_guarda:
+        ldy     #6                      ; l_prg16/l_chr8/l_cfg van seguidos en BSS
+@c:     lda     (nombre),y
+        cmp     l_prg16 - 4,y
+        bne     @r
+        dey
+        cpy     #3
+        bne     @c
+@r:     rts
+
+; Z = 1 si el CRC de la entrada (nombre) casa con fx_crc.
+fx_casa:
+        ldy     #3
+@c:     lda     (nombre),y
+        cmp     fx_crc,y
+        bne     @no
+        dey
+        bpl     @c
+        iny                             ; Z = 1
+@no:    rts
+
+; Antes de lanzar (gg_aviso): si el juego del cursor está en FIX.BIN, enseña «開咗自動畫面修復 /
+; 撳A開始» y espera A. Acarreo = 0 si lo ha enseñado. dir_ent = el juego; se reabre por su clúster.
+fx_aviso:
+        jsr     arch_abrir
+        ldx     #3
+@s:     lda     arch_ini,x
+        sta     fx_ini,x
+        dex
+        bpl     @s
+        jsr     fx_leer_tabla
+        bcs     @no
+        jsr     fx_reabrir              ; cabecera del juego
+        bcs     @no
+        jsr     leer_cabecera
+        bcs     @no
+        jsr     fx_nombre_buf           ; A = 0
+        sta     fx_i
+@e:     jsr     fx_guarda
+        bne     @sig
+        jsr     fx_crc_sd               ; CRC de la PRG en la tarjeta
+        bcs     @no
+        jsr     fx_casa
+        beq     @pinta
+@sig:   jsr     fx_sig
+        inc     fx_i
+        lda     fx_i
+        cmp     fx_n
+        bne     @e
+@no:    sec
+        rts
+@pinta: jsr     filas_limpias           ; pantalla entera en blanco: solo el aviso, en grande
+        lda     #<zh_gg_fix1
+        sta     src
+        lda     #>zh_gg_fix1
+        sta     src + 1
+        ldx     #6
+        ldy     #7
+        jsr     fx_fila
+        lda     src                     ; zh_gg_fix2 va justo tras zh_gg_fix1 (17 bytes)
+        clc
+        adc     #17
+        sta     src
+        ldx     #8
+        ldy     #11
+        jsr     fx_fila
+        lda     #0
+        jsr     zh_pintar
+        jsr     gg_encender
+        ldx     #30                     ; el aviso se ve 0,5 s; luego vale A mantenido o una pulsación
+@w:     jsr     gg_espera
+        dex
+        bpl     @w
+@chk:   jsr     gg_espera
+        lda     botones
+        and     #$80                    ; A (nivel, no flanco: una pulsación basta)
+        beq     @chk
+        lda     #0
+        sta     PPUMASK                 ; aviso fuera mientras carga
+        clc
+        rts
+
+; Fila lógica X = texto (src) desde la columna Y, en blanco antes.
+fx_fila:
+        tya
+        pha
+        jsr     fila_dst
+        jsr     fila_blanca
+        pla
+        tay
+        jmp     copia_src
+
+; Reabre el juego (fx_ini) y lee su primer sector en `sector`.
+fx_reabrir:
+        ldx     #3
+@r:     lda     fx_ini,x
+        sta     arch_ini,x
+        dex
+        bpl     @r
+        jsr     arch_reabrir
+        jmp     arch_leer
+
+; fx_crc = CRC32 de los 2 KiB primeros de la PRG del juego en la tarjeta. Acarreo = 1 si falla.
+fx_crc_sd:
+        jsr     fx_reabrir              ; sector de la cabecera
+        bcs     @mal
+        lda     sector + 6
+        and     #4
+        sta     fx_tr
+        jsr     fx_crc_ini
+        lda     fx_tr
+        bne     @trainer
+        lda     #<(sector + 16)         ; sin trainer: 496 bytes de este sector
+        sta     src
+        lda     #>(sector + 16)
+        sta     src + 1
+        lda     #<496
+        ldx     #>496
+        jsr     fx_bytes_ax
+        lda     #3                      ; tres sectores enteros y 16 bytes
+        bne     @secs
+@trainer:
+        jsr     arch_avanzar            ; el trainer (512) no entra en la suma
+        bcs     @mal
+        lda     #4                      ; la PRG empieza alineada: cuatro sectores
+@secs:  sta     g_num
+@sec:   jsr     fx_crc_sector
+        bcs     @mal
+        dec     g_num
+        bne     @sec
+        lda     fx_tr
+        bne     @fin
+        jsr     arch_avanzar            ; los 16 bytes que faltan
+        bcs     @mal
+        jsr     arch_leer
+        bcs     @mal
+        lda     #<sector
+        sta     src
+        lda     #>sector
+        sta     src + 1
+        lda     #16
+        ldx     #0
+        jsr     fx_bytes_ax
+@fin:   jmp     fx_crc_fin
+@mal:   sec
+        rts
+
+; Avanza un sector del juego y lo suma entero a fx_crc.
+fx_crc_sector:
+        jsr     arch_avanzar
+        bcs     @r
+        jsr     arch_leer
+        bcs     @r
+        lda     #<sector
+        sta     src
+        lda     #>sector
+        sta     src + 1
+        lda     #0
+        ldx     #2                      ; 512
+        jsr     fx_bytes_ax
+        clc
+@r:     rts
+
+; g_rest = X*256 + A, y suma esos bytes desde (src).
+fx_bytes_ax:
+        sta     g_rest
+        stx     g_rest + 1
+        jmp     fx_crc_bytes
+
+; nombre = BUF + 8 (primera entrada de FIX.BIN).
+fx_nombre_buf:
+        lda     #<(BUF + 8)
+        sta     nombre
+        lda     #>(BUF + 8)
+        sta     nombre + 1
+        lda     #0
+        rts
+
+; nombre += 8 (siguiente entrada).
+fx_sig: clc
+        lda     nombre
+        adc     #8
+        sta     nombre
+        bcc     :+
+        inc     nombre + 1
+:       rts
+
+; fx_crc = CRC32 (zlib) de los 2 KiB primeros de la PRG ya copiada en la SRAM (ventana $4800, banco 0).
+fx_crc32:
+        ldx     #REG_PRG
+        stx     REG_SEL
+        lda     #0
+        sta     REG_DAT
+        ldx     #0
+        stx     REG_SEL                 ; el dato SPI otra vez en $4401
+        jsr     fx_crc_ini
+        lda     #<VENTANA
+        sta     src
+        lda     #>VENTANA
+        sta     src + 1
+        lda     #0
+        ldx     #8                      ; 2048
+        jsr     fx_bytes_ax
+        jmp     fx_crc_fin
+
+fx_crc_ini:
+        ldx     #3
+        lda     #0
+@i:     sta     fx_crc,x
+        dex
+        bpl     @i
+fx_crc_fin:
+        ldx     #3
+@f:     lda     fx_crc,x
+        eor     #$FF
+        sta     fx_crc,x
+        dex
+        bpl     @f
+        clc
+        rts
+
+; Suma g_rest bytes desde (src) a fx_crc; src avanza. (fx_nibble pisa X e Y.)
+fx_crc_bytes:
+@b:     ldy     #0
+        lda     (src),y
+        eor     fx_crc
+        sta     fx_crc
+        jsr     fx_nibble
+        jsr     fx_nibble
+        inc     src
+        bne     :+
+        inc     src + 1
+:       lda     g_rest
+        bne     :+
+        dec     g_rest + 1
+:       dec     g_rest
+        lda     g_rest
+        ora     g_rest + 1
+        bne     @b
+        rts
+
+; fx_crc = (fx_crc >> 4) ^ tabla[fx_crc & 15] (como fds.s nibble).
+fx_nibble:
+        lda     fx_crc
+        and     #$0F
+        asl
+        asl
+        sta     g_t2
+        ldy     #4
+@d:     lsr     fx_crc + 3
+        ror     fx_crc + 2
+        ror     fx_crc + 1
+        ror     fx_crc
+        dey
+        bne     @d
+        ldx     g_t2
+        lda     fx_crc
+        eor     fx_tabla,x
+        sta     fx_crc
+        lda     fx_crc + 1
+        eor     fx_tabla + 1,x
+        sta     fx_crc + 1
+        lda     fx_crc + 2
+        eor     fx_tabla + 2,x
+        sta     fx_crc + 2
+        lda     fx_crc + 3
+        eor     fx_tabla + 3,x
+        sta     fx_crc + 3
+        rts
+
+fx_magic: .byte "N8FX", 1
+n_fix:  .byte   "FIX     BIN"
+fx_tabla:
+        .dword  $00000000, $1DB71064, $3B6E20C8, $26D930AC
+        .dword  $76DC4190, $6B6B51F4, $4DB26158, $5005713C
+        .dword  $EDB88320, $F00F9344, $D6D6A3E8, $CB61B38C
+        .dword  $9B64C2B0, $86D3D2D4, $A00AE278, $BDBDF21C
 
 ; A = $5A + los bytes REG+9..REG+17.
 suma_reg:
@@ -1059,23 +1436,6 @@ es_nes: ldy     #8
         bne     @l
 @r:     rts
 
-; g_ioff = el desplazamiento de los textos en gtab (fase 1: la pantalla de trucos sigue en inglés a 8 px).
-idioma_off:
-        lda     #0
-        sta     g_ioff
-        rts
-
-; A = texto -> ptr.
-gtxt:   asl
-        clc
-        adc     g_ioff
-        tax
-        lda     gtab,x
-        sta     ptr
-        lda     gtab + 1,x
-        sta     ptr + 1
-        rts
-
 ; La clave, la máscara y si N8GG es de este juego (g_okreg).
 prepara_clave:
         jsr     clave
@@ -1124,46 +1484,46 @@ gg_pantalla:
 @nada:  clc
         rts
 @hallado:
-        jsr     idioma_off
         jsr     prepara_clave
-        lda     #0
-        sta     PPUMASK
-        lda     #3                      ; la fuente 8px (bancos CHR 2/3/4): el menú a 16 px reparte encima de 127/0/1
-        jsr     reg_chr
-        lda     #$FF                    ; aquí la fila 26 es la ayuda: sin el color de la línea de información
+        lda     #$FF                    ; sin el color de la línea de información
         jsr     fila_info
-        jsr     borrar_pantalla          ; blanco y atributos a cero
+        jsr     filas_limpias           ; las 14 filas lógicas en blanco
         jsr     titulo
+        ldx     #12
+        jsr     fila_dst
+        lda     #<zh_gg_help1
+        sta     src
+        lda     #>zh_gg_help1
+        sta     src+1
+        ldy     #0
+        jsr     copia_src
+        ldx     #13
+        jsr     fila_dst
+        lda     #<zh_gg_help2
+        sta     src
+        lda     #>zh_gg_help2
+        sta     src+1
+        ldy     #0
+        jsr     copia_src
         ini_lista MODO_LISTA
         sta     g_sel
-        jsr     trabajo                 ; pinta las filas al leer el archivo
+        sta     g_pag
+        jsr     trabajo                 ; compone las filas al leer el archivo
         lda     g_ntr
         bne     @hay
-        ldx     #FILA_L0 * 32 + 1       ; sin ningún truco: el aviso en lugar de la lista
-        lda     #>(NT + FILA_L0 * 32)
-        jsr     ppu_dir
-        lda     #8
-        jsr     gtxt
-        jsr     cadm
-@hay:   ldx     #<(NT + 26 * 32 + 1)
-        lda     #>(NT + 26 * 32 + 1)
-        jsr     ppu_dir
-        lda     #4
-        jsr     gtxt
-        jsr     cadm
-        lda     #30
-        jsr     rellena
-        ldx     #<(NT + 27 * 32 + 1)
-        lda     #>(NT + 27 * 32 + 1)
-        jsr     ppu_dir
-        lda     #5
-        jsr     gtxt
-        jsr     cadm
-        lda     #30
-        jsr     rellena
+        ldx     #1                      ; sin ningún truco: el aviso en lugar de la lista
+        jsr     fila_dst
+        lda     #<zh_gg_none
+        sta     src
+        lda     #>zh_gg_none
+        sta     src+1
+        ldy     #0
+        jsr     copia_src
+@hay:   lda     #2
+        jsr     zh_pintar
         jsr     roja
-        jsr     encender
-@bucle: jsr     espera_pad
+        jsr     gg_encender
+@bucle: jsr     gg_espera
         jsr     repetir                 ; mantener ▲ o ▼ repite
         lda     nuevos
         and     #%01000000              ; B: al menú
@@ -1186,7 +1546,7 @@ gg_pantalla:
         bcc     @a
         ldx     #0
 @a:     stx     g_sel
-        jsr     roja
+        jsr     roja_pag
 @n2:    lda     nuevos
         and     #%00001000              ; arriba
         beq     @n3
@@ -1195,7 +1555,7 @@ gg_pantalla:
         ldx     g_ntr
 @b:     dex
         stx     g_sel
-        jsr     roja
+        jsr     roja_pag
 @n3:    lda     nuevos
         beq     @bucle
         jsr     sin_scroll
@@ -1221,11 +1581,61 @@ restaura:
         sta     sel_ant
         rts
 
-; La fila del truco elegido en rojo.
+; La fila del truco elegido en rojo (fila lógica 1 + g_sel mod 10, pareja de tiles).
 roja:   lda     g_sel
+@r:     cmp     #10
+        bcc     @ok
+        sbc     #10
+        bcs     @r
+@ok:    asl
         clc
-        adc     #FILA_L0
+        adc     #4 + $40                ; fila de tiles 2 + 2*(1+sel)
         jmp     fila_roja
+
+; Si el elegido cambió de página de 10, recomponer la lista y repintar; si no, solo el rojo.
+roja_pag:
+        lda     g_sel
+        ldx     #0
+@p:     cmp     #10
+        bcc     @ok
+        sbc     #10
+        inx
+        bcs     @p
+@ok:    cpx     g_pag
+        beq     roja
+        stx     g_pag
+        jsr     filas_lista
+        ini_lista MODO_LISTA
+        jsr     trabajo                 ; recompone las filas de la página nueva (g_sel se conserva)
+        lda     #2
+        jsr     zh_pintar
+        jmp     roja
+
+; Las filas 1-10 en blanco (antes de recomponer una página).
+filas_lista:
+        ldx     #10
+@b:     txa
+        pha
+        jsr     fila_dst
+        jsr     fila_blanca
+        pla
+        tax
+        dex
+        bne     @b
+        rts
+
+; Las 14 filas lógicas en blanco.
+filas_limpias:
+        ldx     #13
+@b:     txa
+        pha
+        jsr     fila_dst
+        jsr     fila_blanca
+        pla
+        tax
+        dex
+        bpl     @b
+        rts
 
 ; A sobre el truco elegido: lo activa o desactiva (si es válido), lo guarda y repinta su casilla.
 conmuta:
@@ -1234,12 +1644,30 @@ conmuta:
         bne     @r
         ldx     g_sel
         jsr     dis_flip
-        lda     g_sel                   ; primero la casilla (estamos justo tras la NMI), después guardar (tarda más que un VBlank)
-        ldx     #2
-        jsr     dir_fila
+        lda     g_sel                   ; primero la casilla en filas_txt, escrita en el VBlank; después guardar
+@p:     cmp     #10
+        bcc     @ok
+        sbc     #10
+        bcs     @p
+@ok:    clc
+        adc     #1
+        tax
+        jsr     fila_dst
         ldx     g_sel
         jsr     casilla
-        sta     PPUDATA
+        ldy     #1
+        sta     (dst),y
+        lda     g_sel
+@p2:    cmp     #10
+        bcc     @ok2
+        sbc     #10
+        bcs     @p2
+@ok2:   clc
+        adc     #1
+        tax
+        jsr     zh_prepara              ; expandir durante la pantalla
+        jsr     zh_espera_vb
+        jsr     zh_escribe
         jsr     sin_scroll
         jmp     gt_guardar
 @r:     rts
@@ -1257,33 +1685,15 @@ casilla:
 @x:     lda     #'x'
         rts
 
-; PPUADDR = la fila del truco A (0-15) en la columna X.
-dir_fila:
-        stx     g_t
-        pha
-        lsr
-        lsr
-        lsr
-        sta     g_t2
-        pla
-        and     #7
-        asl4
-        asl
-        clc
-        adc     g_t
-        adc     #<(NT + FILA_L0 * 32)
-        tax
-        lda     g_t2
-        adc     #>(NT + FILA_L0 * 32)
-        jmp     ppu_dir
-
-; El título: «Trucos: » y el nombre del juego (20 letras como mucho).
-titulo: ldx     #<(NT + 4 * 32 + 1)
-        lda     #>(NT + 4 * 32 + 1)
-        jsr     ppu_dir
-        lda     #0
-        jsr     gtxt
-        jsr     cadm
+; El título en la fila lógica 0: «金手指: » y el nombre del juego (20 letras como mucho).
+titulo: ldx     #0
+        jsr     fila_dst
+        lda     #<zh_gg_title
+        sta     src
+        lda     #>zh_gg_title
+        sta     src+1
+        ldy     #0
+        jsr     copia_src               ; Y = 8 columnas
         lda     pt_lfn
         beq     @corto
         lda     pt_len                  ; sin «.srm»
@@ -1298,6 +1708,7 @@ titulo: ldx     #<(NT + 4 * 32 + 1)
         bcs     @fin
         txa
         asl
+        pha
         tay
         lda     pt_nom + 1,y
         bne     @q
@@ -1305,32 +1716,56 @@ titulo: ldx     #<(NT + 4 * 32 + 1)
         cmp     #' '
         bcs     @p
 @q:     lda     #'?'
-@p:     sta     PPUDATA
+@p:     sta     g_t2
+        pla
+        lsr
+        tax
+        txa
+        clc
+        adc     #8                      ; tras «金手指: » (8 columnas)
+        tay
+        lda     g_t2
+        sta     (dst),y
         inx
         bne     @l
 @corto: ldx     #0
 @c:     lda     pt_corto,x
         cmp     #' '
         beq     @fin
-        sta     PPUDATA
+        sta     (dst),y
+        iny
         inx
         cpx     #8
         bne     @c
 @fin:   rts
 
-; La fila del truco g_ntr: «[x] nombre            resultado». Sin resultado, el nombre usa también su columna (26 en vez de 15).
+; La fila del truco g_ntr (si está en la página en pantalla): «[x] nombre  resultado» en la fila lógica
+; 1 + g_ntr mod 10. Sin resultado, el nombre usa también su columna (25 en vez de 15).
 fila_truco:
         lda     g_ntr
-        ldx     #1
-        jsr     dir_fila
+        ldx     #0
+@p:     cmp     #10
+        bcc     @ok
+        sbc     #10
+        inx
+        bcs     @p
+@ok:    cpx     g_pag
+        beq     :+
+        rts                             ; de otra página: no se compone
+:       clc
+        adc     #1
+        tax
+        jsr     fila_dst
         lda     #'['
-        sta     PPUDATA
+        ldy     #0
+        sta     (dst),y
         ldx     g_ntr
         jsr     casilla
-        sta     PPUDATA
+        ldy     #1
+        sta     (dst),y
         lda     #']'
-        sta     PPUDATA
-        jsr     espacio
+        ldy     #2
+        sta     (dst),y
         lda     g_res                   ; no válido: siempre; si no, el resultado del último lanzamiento de este juego
         cmp     #3
         beq     @t
@@ -1346,23 +1781,35 @@ fila_truco:
         ldx     #14
         cmp     #0
         bne     :+
-        ldx     #25
+        ldx     #24
 :       stx     g_w1
         inx
         stx     g_w
         jsr     pon_nombre
         lda     g_rt
         beq     @r
-        jsr     espacio
-        lda     g_rt                    ; (textos 1, 2 y 3: aplicado, no encontrado, no válido)
-        jsr     gtxt
-        jsr     cadm
-        lda     #10
-        jmp     rellena
+        ldy     #21                     ; el resultado, en chino, desde la columna 21
+        lda     g_rt
+        cmp     #1
+        beq     @ap
+        cmp     #2
+        beq     @nf
+        lda     #<zh_gg_invalid
+        ldx     #>zh_gg_invalid
+        bne     @pon
+@nf:    lda     #<zh_gg_notfound
+        ldx     #>zh_gg_notfound
+        bne     @pon
+@ap:    lda     #<zh_gg_applied
+        ldx     #>zh_gg_applied
+@pon:   sta     src
+        stx     src+1
+        jsr     copia_src
 @r:     rts
 
-; El nombre del truco (g_w columnas, con «…» si no cabe): lo que sigue a los códigos; sin él, los códigos. En una línea no
-; válida, lo que sigue a su primer «#» (si lo tiene y hay algo detrás); si no, la línea tal cual.
+; El nombre del truco en (dst) desde la columna 4 (g_w columnas, con «…» si no cabe): lo que sigue a los
+; códigos; sin él, los códigos. En una línea no válida, lo que sigue a su primer «#» (si lo tiene y hay algo
+; detrás); si no, la línea tal cual. Los bytes >= $80 van como «?» (a 16 px no son texto chino válido).
 pon_nombre:
         ldx     g_nom
         lda     g_res
@@ -1407,12 +1854,16 @@ pon_nombre:
 @w:     cpy     g_w
         bcs     @fin
         cpx     g_e
-        bcs     @pad
+        bcs     @fin                     ; el resto ya está en blanco
         lda     linea,x
         cmp     #' '
-        bcs     :+
-        lda     #' '
-:       cpy     g_w1
+        bcc     @esp
+        cmp     #$80
+        bcc     @chk
+        lda     #'?'
+        bne     @chk
+@esp:   lda     #' '
+@chk:   cpy     g_w1
         bne     @p
         pha
         lda     g_w
@@ -1420,17 +1871,24 @@ pon_nombre:
         pla
         bcs     @p
         lda     #C_PUNTOS
-@p:     sta     PPUDATA
+@p:     pha
+        tya
+        clc
+        adc     #4
+        tay
+        pla
+        sta     (dst),y
+        tya
+        sec
+        sbc     #4
+        tay
         inx
         iny
         bne     @w
-@pad:   cpy     g_w
-        bcs     @fin
-        jsr     espacio
-        iny
-        bne     @pad
 @fin:   rts
 
+
+; Salta los espacios y tabuladores de linea desde X.
 salta:  lda     linea,x
         beq     @r
         cmp     #' '
@@ -1441,95 +1899,11 @@ salta:  lda     linea,x
         bne     salta
 @r:     rts
 
-; ---------------------------------------------------------------------------------------------- aviso (A sobre el juego)
-gg_aviso:
-        jsr     es_nes
-        bne     @no
-        jsr     prepara_clave
-        ini_lista MODO_CUENTA
-        jsr     trabajo
-        lda     g_on
-        beq     @no                     ; ninguno activado: nada que decir
-        sta     g_num
-        ldx     #FILAS + 1              ; la fila de información: «已開啟金手指:#»
-        lda     #<zh_gg_aviso_on
-        sta     ptr
-        lda     #>zh_gg_aviso_on
-        sta     ptr+1
-        jsr     aviso_componer
-        ldx     #FILAS + 2              ; la de la ayuda: «無效:#» o en blanco
-        lda     g_inv
-        sta     g_num
-        beq     @sin
-        lda     #<zh_gg_aviso_inv
-        sta     ptr
-        lda     #>zh_gg_aviso_inv
-        sta     ptr+1
-        jsr     aviso_componer
-        jmp     @pinta
-@sin:   jsr     fila_dst
-        jsr     fila_blanca
-@pinta: lda     #0
-        jsr     zh_pintar               ; a 16 px, con los glifos del aviso en el reparto
-        lda     botones                 ; ~2 s, o hasta que se pulse un botón
-        sta     antes
-        ldx     #120
-@w:     stx     g_t
-        jsr     espera_pad
-        lda     nuevos
-        and     #%11010000
-        bne     @fuera
-        ldx     g_t
-        dex
-        bne     @w
-@fuera: clc                             ; acarreo = 0: el aviso está en pantalla (sigue a la vista mientras carga)
-        rts
-@no:    sec
-        rts
-
-; Compone en la fila lógica X la plantilla de ptr con «#» = g_num (el aviso en chino, a 16 px).
-aviso_componer:
-        jsr     fila_dst
-        jsr     fila_blanca
-        ldy     #0
-        sty     g_pa                    ; columna de destino
-@c:     lda     (ptr),y
-        beq     @fin
-        cmp     #'#'
-        bne     @pon
-        sty     g_pa+1
-        ldy     g_pa
-        lda     g_num
-        cmp     #10
-        bcc     @u
-        pha
-        lda     #'1'
-        sta     (dst),y
-        iny
-        pla
-        sbc     #10
-@u:     ora     #'0'
-        sta     (dst),y
-        iny
-        sty     g_pa
-        ldy     g_pa+1
-        iny
-        bne     @c
-@pon:   sty     g_pa+1
-        ldy     g_pa
-        sta     (dst),y
-        iny
-        sty     g_pa
-        ldy     g_pa+1
-        iny
-        bne     @c
-@fin:   rts
-
-
-; ---------------------------------------------------------------------------------------------- utilidades de pantalla (como opciones.s)
-; Una pulsación nueva (sin repetir) cada fotograma: espera la NMI y deja en `nuevos` lo que se ha pulsado desde antes.
-espera_pad:
-        jsr     espera_nmi
+; Una pulsación nueva cada fotograma (como opciones.s, pero en este overlay).
+gg_espera:
+        lda     nmis
+@vb:    cmp     nmis
+        beq     @vb
         lda     antes
         eor     #$FF
         and     botones
@@ -1538,58 +1912,108 @@ espera_pad:
         sta     antes
         rts
 
-espera_nmi:
+; Enciende la pantalla en un VBlank; lo que esté pulsado ahora no cuenta.
+gg_encender:
+        lda     #$FF
+        sta     antes
         lda     nmis
 @vb:    cmp     nmis
         beq     @vb
-        rts
-
-; Enciende la pantalla (pintada con ella apagada) en un VBlank; lo que esté pulsado ahora no cuenta.
-encender:
-        lda     #$FF
-        sta     antes
-        jsr     espera_nmi
         jsr     sin_scroll
         lda     #%00001010
         sta     PPUMASK
         rts
 
-; Filas 3-27 en blanco (con la pantalla apagada).
-limpiar:
-        ldx     #<(NT + 3 * 32)
-        lda     #>(NT + 3 * 32)
-        jsr     ppu_dir
-        ldx     #25
-@f:     ldy     #32
-@c:     jsr     espacio
-        dey
-        bne     @c
-        dex
-        bne     @f
+; El aviso al lanzar con A: «開咗金手指: N» en la fila de información y, si los hay, «唔啱: K» en la de
+; ayuda, ~2 s o hasta pulsar A, B o Start. Acarreo = 0 si se ha enseñado (sigue a la vista mientras carga).
+gg_aviso:
+        jsr     es_nes
+        bne     @nada
+        jsr     fx_aviso                ; «開咗自動畫面修復 / 撳A開始» si está en FIX.BIN
+        lda     opc_bits                ; (lda no toca el acarreo de fx_aviso)
+        bpl     @sin_gg
+        jsr     prepara_clave
+        ini_lista MODO_CUENTA
+        jsr     trabajo
+        lda     g_on
+        beq     @nada
+        ldx     #11
+        jsr     fila_dst
+        jsr     fila_blanca
+        lda     #<zh_gg_aviso_on
+        sta     src
+        lda     #>zh_gg_aviso_on
+        sta     src+1
+        lda     g_on
+        jsr     cad_num
+        lda     g_inv
+        beq     @pinta
+        ldx     #12
+        jsr     fila_dst
+        jsr     fila_blanca
+        lda     #<zh_gg_aviso_inv
+        sta     src
+        lda     #>zh_gg_aviso_inv
+        sta     src+1
+        lda     g_inv
+        jsr     cad_num
+@pinta: lda     #0
+        jsr     zh_pintar
+        jsr     gg_encender
+        lda     #120
+        sta     g_num
+@espera:
+        jsr     gg_espera
+        lda     nuevos
+        and     #%11010000              ; A, B o Start: seguir ya
+        bne     @fin
+        dec     g_num
+        bne     @espera
+@fin:   clc
+@sin_gg:
+        rts
+@nada:  sec
         rts
 
-; El texto de 0 terminado de ptr a la PPU; deja en Y las letras.
-cadm:   ldy     #0
-@c:     lda     (ptr),y
-        beq     @f
-        sta     PPUDATA
-        iny
-        bne     @c
-@f:     rts
-
-; Rellena con espacios hasta A columnas (Y = las ya escritas).
-rellena:
+; Copia (src) a (dst) cambiando «#» por el número A en decimal (0-99).
+cad_num:
         sta     g_t
-@p:     cpy     g_t
-        bcs     @f
-        jsr     espacio
-        iny
-        bne     @p
-@f:     rts
+        lda     #0
+        sta     g_num
+        ldy     #0
+        sty     g_t2
+@c:     ldy     g_t2
+        lda     (src),y
+        beq     @fin
+        inc     g_t2
+        cmp     #'#'
+        bne     @pon
+        lda     g_t
+        cmp     #10
+        bcc     @uno
+        ldx     #0
+@d:     sec
+        sbc     #10
+        inx
+        cmp     #10
+        bcs     @d
+        pha
+        txa
+        ora     #'0'
+        ldy     g_num                   ; (g_num guarda la columna; se reutiliza abajo)
+        sta     (dst),y
+        inc     g_num
+        pla
+@uno:   ora     #'0'
+@pon:   ldy     g_num
+        sta     (dst),y
+        inc     g_num
+        bne     @c
+@fin:   rts
 
 ; ---------------------------------------------------------------------------------------------- datos
         .segment "GGOVL"
-        .include "zh_strings.inc"       ; zh_gg_aviso_on / zh_gg_aviso_inv (el aviso en chino)
+        .include "zh_gg.inc"       ; zh_gg_aviso_on / zh_gg_aviso_inv (el aviso en chino)
 firma:  .byte   "N8GG"
 gt_firma: .byte "N8GT"
 n_gg:   .byte   "GG         "
@@ -1597,17 +2021,3 @@ letras: .byte   "APZLGITYEOXUKSVN"
 ext_tab: .byte   "txtsrm"
 nes_t:  .byte   "NES"
 cero:   .byte   0
-
-; Los textos de la pantalla de trucos, en los tres idiomas (no caben en el bloque de idioma del OS: 127 textos como mucho):
-; 0 título, 1 aplicado, 2 no encontrado, 3 no válido (hasta 10 letras), 4 y 5 ayuda de las filas 26 y 27 (hasta 30),
-; 6 y 7 el aviso («#» = un número), 8 sin trucos (hasta 28).
-gtab:   .word   en0, en1, en2, en3, en4, en5, en6, en7, en8
-en0:    .byte   "Cheats: ", 0
-en1:    .byte   "applied", 0
-en2:    .byte   "not found", 0
-en3:    .byte   "invalid", 0
-en4:    .byte   "Up/Down  A: on/off", 0
-en5:    .byte   "Start: launch  B: back", 0
-en6:    .byte   "Cheats on: #", 0
-en7:    .byte   "Invalid: #", 0
-en8:    .byte   "No cheats in the file", 0

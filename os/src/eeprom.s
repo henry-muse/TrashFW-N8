@@ -28,7 +28,7 @@
         .include "os.inc"
         .include "textos_ids.inc"
 
-        .import ppu_dir, cadena, espacio, sin_scroll, txt_ptr, txt_src, fila_dst, fila_blanca, copia_src, zh_pintar
+        .import espacio, sin_scroll, txt_ptr, txt_src, fila_dst, fila_blanca, copia_src, zh_pintar
         .importzp ptr, src
 
 EEP     = $5400

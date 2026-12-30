@@ -28,14 +28,12 @@
         .setcpu "6502"
         .include "os.inc"
 
-        .import tipo_arranque, pt_err, fds_caras, fds_desp, r_ini, l_ent, abrir_edfc
-        .import ovl_entrada0
+        .import tipo_arranque, pt_err, fds_caras, fds_desp, r_ini, l_ent, abrir_edfc, opc_bits
         .import dir_buscar, arch_abrir, arch_leer, arch_avanzar, arch_reabrir, arch_ini, arch_lba, sector
         .import fat_error, leer_sector, ent_clus, sd_escribir_sector, sd_error, arch_tam
         .import tramo_ini, tramo_sig, tr_lba, tr_n, tr_fin, fat_desp, sd_multi_ini, sd_parar, sd_base
         .importzp sd_lba, sd_ptr, dir_ent, nombre, clus, E_FIN, E_DATOS
 
-OPC_SS    = $6131               ; N8OP +17: save states (gg.s, ss.s)
 REG_PRG   = 128                 ; banco de 2 KiB de la SRAM PRG en $4800-$4FFF
 VENTANA   = $4800
 MARCA     = $6180
@@ -130,6 +128,24 @@ fds_cargar:
         sta     o_pos+1
         lda     fds_caras
         jsr     escribir_b
+        lda     #<$DFFE                 ; espera con el disco fuera al arrancar (fds_parche.s, espera): $FF =
+        sta     o_pos                   ; manual (手動入碟, bit 5: fuera hasta pulsar A), 185 = 370 preguntas del
+                                        ; bucle de arranque (~6,2 s; música medida en emu: 6,13 s), 0 = sin
+                                        ; espera (opción FDS en 關, bit 4). Manual manda sobre la de música.
+        lda     opc_bits
+        and     #$20
+        beq     @auto
+        lda     #$FF
+        bne     @espera
+@auto:  lda     opc_bits
+        and     #$10
+        bne     @sin_espera
+        lda     #185
+        bne     @espera
+@sin_espera:
+        lda     #0
+@espera:
+        jsr     escribir_b
         jmp     @enganches
 @err:   lda     #L_SD
         sec
@@ -150,7 +166,7 @@ fds_cargar:
         lda     (o_bp),y
         sta     o_pos+1
         ora     o_pos
-        beq     @caras
+        beq     @estado
         iny
         lda     (o_bp),y
         sta     o_cuenta
@@ -179,6 +195,63 @@ fds_cargar:
         bcc     @e
         inc     o_bp+1
         jmp     @e
+        ; ---- con espera al arrancar (música o manual): las lecturas absolutas de $4032 de la copia de la
+        ; BIOS pasan a $4230, el estado con «disco fuera» del HDL; $4032 siempre dice «dentro» y la BIOS
+        ; saltaba la animación y la música. El parche mantiene el disco fuera al principio (espera, en $EF33).
+@estado:
+        lda     opc_bits
+        and     #$20
+        bne     @scan_ini               ; manual: también se cambia
+        lda     opc_bits
+        and     #$10
+        bne     @caras                  ; 關 y sin manual: la BIOS tal cual
+@scan_ini:
+        lda     #K_FIJO
+        sta     o_k
+        lda     #<$E000
+        sta     o_pos
+        lda     #>$E000
+        sta     o_pos+1
+@scan:  jsr     leer_b
+        jsr     es_op
+        bne     @sig
+        lda     #1
+        jsr     mas_pos
+        jsr     leer_b
+        cmp     #$32
+        bne     @atras
+        lda     #1
+        jsr     mas_pos
+        jsr     leer_b
+        cmp     #$40
+        bne     @atras2
+        lda     #$42                    ; $4032 -> $4230 (byte bajo -2, alto +2)
+        jsr     escribir_b
+        lda     o_pos
+        bne     :+
+        dec     o_pos+1
+:       dec     o_pos
+        lda     #$30
+        jsr     escribir_b
+        jmp     @sig
+@atras2:
+        lda     o_pos
+        bne     :+
+        dec     o_pos+1
+:       dec     o_pos
+@atras: lda     o_pos
+        bne     :+
+        dec     o_pos+1
+:       dec     o_pos
+@sig:   inc     o_pos
+        bne     :+
+        inc     o_pos+1
+:       lda     o_pos+1
+        cmp     #$FF
+        bne     @scan
+        lda     o_pos
+        cmp     #$FE
+        bcc     @scan
         ; ---- las caras: cara k en k x 64 KiB, por tramos de clústeres seguidos
 @caras: ldx     #3
 @ini:   lda     r_ini,x
@@ -311,26 +384,7 @@ fds_cargar:
         sta     MARCA,x
         dex
         bpl     @m
-        ; con «Save states» en Sí, su overlay encima de este (como gg.s: gg_lanzar); vuelve a lanzar.s. Un fallo no impide lanzar
-        lda     OPC_SS
-        cmp     #2
-        bcs     @no
-        tax
-        adc     #$A5                    ; (acarreo = 0)
-        cmp     OPC_SS + 1
-        bne     @no
-        txa
-        beq     @no
-        ldx     #4                      ; desde el búfer del banco 8: el overlay que se carga pisa este
-:       lda     @vuelve,x
-        sta     BUF,x
-        dex
-        bpl     :-
-        lda     #OVL_EEP                ; (ss.s va en la ranura de la EEPROM: ss_preparar es su entrada 0)
-        jmp     BUF
-@vuelve:
-        jsr     ovl_entrada0
-@no:    clc
+        clc
         rts
 
 ; ------------------------------------------------------------------------------------------------ guardar

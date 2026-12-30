@@ -23,7 +23,7 @@
         .include "os.inc"
 
         .export banco
-        .import principal, ppu_dir, cadena, info_de_ent, dec16, fila_blanca, copia_src, txt_src, reg_chr, borrar_pantalla
+        .import principal, info_de_ent, dec16, fila_blanca, copia_src, txt_src, fila_dst, zh_pintar
         .importzp ptr, dst, src, botones, nmis, mando_on, w16
         .import dir_abrir_raiz, dir_buscar, dir_abrir, dir_siguiente, ent_clus
         .import arch_abrir, arch_leer, arch_avanzar, arch_tam, sector, lfn_val, ucs_a_fuente, lfn_lo
@@ -591,32 +591,23 @@ pantalla:
         lda     #0
         sta     mando_on
         sta     PPUMASK
-        lda     #3                      ; la fuente 8px (bancos CHR 2/3/4); el modo banco sigue en español a 8 px (fase 1)
-        jsr     reg_chr
-        jsr     borrar_pantalla          ; blanco y atributos a cero
-        lda     #$80
-        sta     PPUCTRL
         jsr     leer_lista
-        ldx     #7                      ; filas 7-27 en blanco
+        ldx     #13                     ; las 14 filas lógicas en blanco
 @borra: txa
         pha
-        jsr     fila_ppu_x
-        ldx     #32
-        lda     #' '
-@b:     sta     PPUDATA
-        dex
-        bne     @b
+        jsr     fila_dst
+        jsr     fila_blanca
         pla
         tax
-        inx
-        cpx     #28
-        bne     @borra
-        ; título: «Modo banco  i/n»
-        jsr     texto_blanco
+        dex
+        bpl     @borra
+        ; título: «測試台模式  i/n» en la fila lógica 0
+        ldx     #0
+        jsr     fila_dst
         ldy     #0
-        lda     #<t_banco
+        lda     #<zh_banco_tit
         sta     src
-        lda     #>t_banco
+        lda     #>zh_banco_tit
         sta     src+1
         jsr     copia_src
         lda     bk_i
@@ -658,21 +649,16 @@ pantalla:
         tax
         lda     cifras_hex,x
         sta     (dst),y
-@tit:   lda     #>FILA_TIT
-        ldx     #<FILA_TIT
-        jsr     texto_ppu
-        lda     bk_hay
+@tit:   lda     bk_hay
         bne     @hay
-        jsr     texto_blanco            ; sin entrada: lista terminada
+        ldx     #1                      ; sin entrada: lista terminada
+        jsr     fila_dst
         ldy     #0
-        lda     #<t_fin
+        lda     #<zh_banco_fin
         sta     src
-        lda     #>t_fin
+        lda     #>zh_banco_fin
         sta     src+1
         jsr     copia_src
-        lda     #>FILA_RUTA
-        ldx     #<FILA_RUTA
-        jsr     texto_ppu
         jmp     @codigo
 @hay:   jsr     pintar_ruta
         jsr     texto_blanco            ; información (o que no está)
@@ -681,15 +667,15 @@ pantalla:
         jsr     texto_blanco
         jsr     info_de_ent
         jmp     @inf
-@falta: ldy     #0
-        lda     #<m_noarch
+@falta: jsr     texto_blanco
+        ldy     #0
+        lda     #<zh_banco_noarch
         sta     src
-        lda     #>m_noarch
+        lda     #>zh_banco_noarch
         sta     src+1
         jsr     copia_src
-@inf:   lda     #>FILA_INF
-        ldx     #<FILA_INF
-        jsr     texto_ppu
+@inf:   ldx     #4                       ; la información, en la fila lógica 4
+        jsr     copia_fila
 @codigo:
         jsr     pintar_codigo
         lda     bk_err                  ; el motivo del último fallo
@@ -697,20 +683,20 @@ pantalla:
         asl                             ; el texto del mensaje n: 2 * n en la tabla del idioma (idioma.s)
         tax
         jsr     txt_src
-        jsr     texto_blanco
+        ldx     #11                      ; el motivo, en la fila lógica 11
+        jsr     fila_dst
         ldy     #0
         jsr     copia_src
-        lda     #>FILA_MSJ
-        ldx     #<FILA_MSJ
-        jsr     texto_ppu
-@ayuda: lda     #>FILA_AYU
-        ldx     #<FILA_AYU
-        jsr     ppu_dir
-        lda     #<t_ayuda
-        sta     ptr
-        lda     #>t_ayuda
-        sta     ptr+1
-        jsr     cadena
+@ayuda: ldx     #12                      ; la ayuda, en la fila lógica 12
+        jsr     fila_dst
+        lda     #<zh_banco_ayuda
+        sta     src
+        lda     #>zh_banco_ayuda
+        sta     src+1
+        ldy     #0
+        jsr     copia_src
+        lda     #2
+        jsr     zh_pintar
         ; pantalla encendida y el mando
         lda     nmis
 @v:     cmp     nmis
@@ -840,37 +826,6 @@ texto_blanco:
         sta     dst+1
         jmp     fila_blanca
 
-; bk_texto -> PPU en A (alto) / X (bajo).
-texto_ppu:
-        jsr     ppu_dir
-        ldy     #0
-@c:     lda     bk_texto,y
-        cmp     #$A0                    ; la codificación china del menú no se ve a 8 px: «?» (fase 1)
-        bcc     :+
-        lda     #'?'
-:       sta     PPUDATA
-        iny
-        cpy     #B_ANCHO
-        bne     @c
-        rts
-
-; PPU en la fila X (columna 0).
-fila_ppu_x:
-        lda     #0
-        sta     ptr+1
-        txa
-        asl
-        asl
-        asl
-        asl
-        rol     ptr+1
-        asl
-        rol     ptr+1
-        tax
-        lda     ptr+1
-        ora     #>NT
-        jmp     ppu_dir
-
 ; w16 (0-65535) en decimal en (dst) desde Y. dec16 de principal llega a 999: aquí, millares y decenas de millar.
 dec16_grande:
         lda     #0
@@ -957,17 +912,10 @@ pintar_ruta:
         lda     #C_PUNTOS
         sta     bk_texto + B_ANCHO - 1
 :       lda     bk_cuenta
-        asl
-        asl
-        asl
-        asl
-        asl                             ; x 32
         clc
-        adc     #<FILA_RUTA
+        adc     #1                      ; filas lógicas 1-3
         tax
-        lda     #>FILA_RUTA
-        adc     #0
-        jsr     texto_ppu
+        jsr     copia_fila
         inc     bk_cuenta
         lda     bk_cuenta
         cmp     #3
@@ -1009,19 +957,18 @@ car_utf8:
 @raro:  lda     #'?'
 @ya:    rts
 
-; Las dos filas del código: bloque, los 16 bits de bk_i (o de su complemento), bloque.
+; Las dos filas del código (filas lógicas 6 y 7): bloque, los 16 bits de bk_i (o de su complemento), bloque.
+; El PC las lee en tools/consola/banco.py (filas de tiles 14 y 16, columnas 1-18).
 pintar_codigo:
-        lda     #>FILA_COD
-        ldx     #<FILA_COD
-        jsr     ppu_dir
+        ldx     #6
+        jsr     fila_dst
         lda     bk_i
         sta     w16
         lda     bk_i+1
         sta     w16+1
         jsr     @fila
-        lda     #>(FILA_COD + 32)
-        ldx     #<(FILA_COD + 32)
-        jsr     ppu_dir
+        ldx     #7
+        jsr     fila_dst
         lda     bk_i
         eor     #$FF
         sta     w16
@@ -1029,27 +976,37 @@ pintar_codigo:
         eor     #$FF
         sta     w16+1
 @fila:  lda     #C_BLOQUE
-        sta     PPUDATA
+        ldy     #0
+        sta     (dst),y
+        iny
         ldx     #16
 @b:     asl     w16
         rol     w16+1
         lda     #' '
         bcc     :+
         lda     #C_BLOQUE
-:       sta     PPUDATA
+:       sta     (dst),y
+        iny
         dex
         bne     @b
         lda     #C_BLOQUE
-        sta     PPUDATA
+        sta     (dst),y
+        rts
+
+; bk_texto (28 columnas) a la fila lógica X.
+copia_fila:
+        jsr     fila_dst
+        ldy     #B_ANCHO - 1
+@c:     lda     bk_texto,y
+        sta     (dst),y
+        dey
+        bpl     @c
         rts
 
         .segment "RODATA"
 firma_bk:   .byte "N8BK"
 n_banco:    .byte "BANCO   TXT"
-t_banco:    .byte "Modo banco  ", 0
-t_fin:      .byte "Lista terminada", 0
-t_ayuda:    .byte "Start lanzar ", C_IZQ, C_CURSOR, " otra B men", C_u, 0
-m_noarch:   .byte "No encuentro el archivo", 0
+        .include "zh_banco.inc"   ; zh_banco_tit / fin / help / noarch (chino a 16 px)
 t_ram_dir:  .byte "!ram="
 t_ram_tit:  .byte "  RAM=", 0
 cifras_hex: .byte "0123456789ABCDEF"

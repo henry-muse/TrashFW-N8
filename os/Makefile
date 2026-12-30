@@ -3,7 +3,11 @@
 B := build
 OBJS := $(B)/arranque.o $(B)/principal.o $(B)/sd.o $(B)/fat.o $(B)/lanzar.o $(B)/partida.o $(B)/orden.o $(B)/nsf.o $(B)/nsf_ovl.o $(B)/banco.o $(B)/fds.o $(B)/fds_ovl.o $(B)/opciones.o $(B)/eeprom.o $(B)/idioma.o $(B)/zh16.o $(B)/overlay.o $(B)/gg.o
 
-all: $(B)/OS.BIN $(B)/fds_parche.bin $(B)/ZH.BIN $(B)/NSFPLAY.BIN
+all: $(B)/OS.BIN $(B)/fds_parche.bin $(B)/ZH.BIN $(B)/NSFPLAY.BIN $(B)/LOGO.BIN
+
+# EDFC/LOGO.BIN: el logo de arranque (opciones.s logo_boot; sin él, arranque directo al menú).
+$(B)/LOGO.BIN: logo.hex herramientas/gen_logo.py | $(B)
+	python3 -I herramientas/gen_logo.py $< $@
 
 # La versión del título (y de «Acerca de») sale de git cada vez: última etiqueta + commits desde ella (version.py). Solo
 # se reescribe si cambia, así que no recompila de más.
@@ -27,7 +31,7 @@ $(B)/fuente_alta.glf: $(B)/fuente.glf
 $(B)/textos_ids.inc: textos.json textos_zh.json zh_glyphs.hex herramientas/textos.py | $(B)
 	python3 -I herramientas/textos.py textos.json $(B)
 
-$(B)/idioma_en.bin $(B)/ZH.BIN $(B)/zh_strings.inc: $(B)/textos_ids.inc
+$(B)/idioma_en.bin $(B)/ZH.BIN $(B)/zh_strings.inc $(B)/zh_gg.inc $(B)/zh_banco.inc: $(B)/textos_ids.inc
 
 $(B)/%.o: src/%.s src/os.inc $(B)/version.inc src/fds_tablas.inc $(B)/fuente.glf $(B)/fuente_asc.glf $(B)/fuente_alta.glf $(B)/textos_ids.inc | $(B)
 	ca65 -I src -I $(B) --bin-include-dir $(B) -o $@ $<
@@ -50,7 +54,7 @@ $(B)/OS.BIN: $(OBJS) n8os.cfg
 # enlazar el OS, 1 KiB) y detrás el reproductor (nsf/nsfplay.s) en inglés, español y portugués: 8 KiB cada uno (banco
 # 126, la fuente; banco 127, el reproductor), de los que el OS copia el del idioma del menú a los bancos 126 y 127 de la
 # SRAM PRG. Ver docs/reproductor-nsf.md.
-NSF_IDIOMAS := en   # fase 1: el reproductor NSF sigue en inglés (8px)
+NSF_IDIOMAS := zh   # fase 2: el reproductor NSF en chino a 16 px (etiquetas y ayuda)
 
 $(B)/nsf_%/pantalla.inc: nsf/gen_pantalla.py | $(B)
 	mkdir -p $(@D)
@@ -63,6 +67,7 @@ $(B)/nsf_%/banco.bin: nsf/nsfplay.s nsf/nsfplay.cfg $(B)/fuente.glf $(B)/nsf_%/p
 $(B)/NSFPLAY.BIN: $(B)/OS.BIN $(foreach l,$(NSF_IDIOMAS),$(B)/nsf_$(l)/banco.bin)
 	cat $(B)/NSFOVL.BIN $(foreach l,$(NSF_IDIOMAS),$(B)/nsf_$(l)/banco.bin) > $@
 	@test $$(stat -c %s $@) -eq 9216 || (echo "NSFPLAY.BIN no mide 9216 bytes"; rm -f $@; exit 1)
+
 
 $(B):
 	mkdir -p $@

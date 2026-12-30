@@ -116,15 +116,22 @@ def main():
     (salida / 'idioma_en.bin').write_bytes(bloque)
     (salida / 'ZH.BIN').write_bytes(zhbin)
 
-    lineas = ['; zh_strings.inc — GENERADO por herramientas/textos.py desde textos_zh.json («extra»): no se edita.',
-              '; Textos fijos de otras pantallas, ya codificados (chino = 2 bytes / 2 columnas; ver textos.py).']
-    for clave, texto in extra.items():
-        cod = codificar(clave, texto)
-        lineas.append(f'zh_{clave}: .byte ' + ', '.join(f'${b:02X}' for b in cod + b'\0')
-                      + f'   ; {texto}')
+    # Un .inc por consumidor (cada overlay solo lleva sus textos: el espacio es justo)
+    grupos = {'zh_strings.inc': lambda c: not c.startswith(('gg_', 'banco_', 'nsf_')),
+              'zh_gg.inc': lambda c: c.startswith('gg_'),
+              'zh_banco.inc': lambda c: c.startswith('banco_')}
+    for archivo, vale in grupos.items():
+        lineas = [f'; {archivo} — GENERADO por herramientas/textos.py desde textos_zh.json («extra»): no se edita.',
+                  '; Textos fijos de otras pantallas, ya codificados (chino = 2 bytes / 2 columnas; ver textos.py).']
+        for clave, texto in extra.items():
+            if not vale(clave):
+                continue
+            cod = codificar(clave, texto)
+            lineas.append(f'zh_{clave}: .byte ' + ', '.join(f'${b:02X}' for b in cod + b'\0')
+                          + f'   ; {texto}')
+        (salida / archivo).write_text('\n'.join(lineas) + '\n')
     if errores:
         sys.exit('textos_zh.json no es válido:\n  ' + '\n  '.join(errores))
-    (salida / 'zh_strings.inc').write_text('\n'.join(lineas) + '\n')
     print(f'textos: {len(orden)} textos en chino, bloque de {len(bloque)} bytes, '
           f'ZH.BIN {len(zhbin)} bytes ({len(chars)} glifos)')
 

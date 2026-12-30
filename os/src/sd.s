@@ -93,14 +93,15 @@ sd_cmd: lda     #$FF
         lda     sd_c
         ora     #$40
         jsr     spi
-        lda     sd_arg
+        lda     #0                      ; el argumento, byte alto primero (spi pisa X: el contador va en sd_n,
+        sta     sd_n                    ; que luego se reutiliza para la respuesta)
+@arg:   ldx     sd_n
+        lda     sd_arg,x
         jsr     spi
-        lda     sd_arg+1
-        jsr     spi
-        lda     sd_arg+2
-        jsr     spi
-        lda     sd_arg+3
-        jsr     spi
+        inc     sd_n
+        lda     sd_n
+        cmp     #4
+        bne     @arg
         lda     sd_crc
         jsr     spi
         lda     #0
@@ -116,11 +117,11 @@ sd_cmd: lda     #$FF
         rts
 
 arg_cero:
+        ldx     #3
         lda     #0
-        sta     sd_arg
-        sta     sd_arg+1
-        sta     sd_arg+2
-        sta     sd_arg+3
+@z:     sta     sd_arg,x
+        dex
+        bpl     @z
         lda     #$FF
         sta     sd_crc
         rts
@@ -406,12 +407,13 @@ sd_leer_sector:
 
 ; ---------------------------------------------------------------------------------------------- escritura
 ; Escribe en el sector sd_lba los 512 bytes de (sd_ptr), con CMD24. No cambia sd_lba ni sd_ptr. Acarreo = 1 y
-; sd_error si falla. Cada byte espera a que el SPI quede libre (spi), como el diagnóstico.
+; sd_error si falla. Los 512 bytes van seguidos por $4401, sin esperar al SPI, igual que en la BIOS (con el bit 0 del
+; reg 2 el SPI va más rápido que la CPU); las órdenes y la respuesta sí esperan (spi).
 sd_escribir_sector:
-        jsr     arg_lba
+        jsr     cs_bajo
+@cmd:   jsr     arg_lba
         lda     #24
         sta     sd_c
-        jsr     cs_bajo
         jsr     sd_cmd
         beq     @datos
         jsr     sd_fin
@@ -423,12 +425,12 @@ sd_escribir_sector:
         jsr     spi
         ldy     #0
 @p1:    lda     (sd_ptr),y
-        jsr     spi                     ; esperando a que el SPI quede libre en cada byte (1.3.0.54: sin esperar,
-        iny                             ; en el N8 de Famicom de SCano92 no se grababa nada; el diagnóstico, que
-        bne     @p1                     ; espera, sí escribe)
+        sta     REG_DAT
+        iny
+        bne     @p1
         inc     sd_ptr+1
 @p2:    lda     (sd_ptr),y
-        jsr     spi
+        sta     REG_DAT
         iny
         bne     @p2
         dec     sd_ptr+1
@@ -436,8 +438,13 @@ sd_escribir_sector:
         jsr     spi
         lda     #$FF
         jsr     spi
-        lda     #$FF                    ; respuesta de datos: xxx0 0101 = aceptado
+        lda     #$FF                    ; respuesta de datos (un $FF de espera es posible); xxx0 0101 = aceptado
         jsr     spi
+        cmp     #$FF
+        bne     @hay_resp
+        lda     #$FF
+        jsr     spi
+@hay_resp:
         sta     sd_r1
         and     #$1F
         cmp     #$05
@@ -445,8 +452,9 @@ sd_escribir_sector:
         jsr     sd_fin
         lda     #E_RECHAZO
         jmp     error
-@ocupada:                               ; mientras graba, la tarjeta contesta $00; hasta 65536 intentos (~1,5 s)
-        lda     #0
+@ocupada:                               ; mientras graba, la tarjeta contesta $00; hasta ~4x65536 intentos
+        ldx     #4
+@o0:    lda     #0
         sta     sd_n
         sta     sd_n+1
 @o:     lda     #$FF
@@ -457,6 +465,8 @@ sd_escribir_sector:
         bne     @o
         dec     sd_n+1
         bne     @o
+        dex
+        bne     @o0
         jsr     sd_fin
         lda     #E_OCUPADA
         jmp     error

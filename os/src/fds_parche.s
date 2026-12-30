@@ -21,12 +21,21 @@
 ;   $E445  comprobar la cabecera del disco (CheckDiskHeader, entrada pública: la llaman la BIOS y algunos juegos,
 ;          p. ej. Doki Doki Panic) -> buscar_cara, que elige la cara cuyo ID coincide con el que pide el juego, hace
 ;          lo que había en $E445 (JSR $E6E3) y sigue en $E448: cambio de cara automático. Busca desde la cara
-;          que está puesta; si el ID lo tienen varias caras (14 discos de la colección, casi todos de Hacker
-;          International) y llama LoadFiles, elige la que tiene los archivos que pide el juego (#18).
+;          que está puesta: si el juego pide un ID que tienen varias caras (14 discos de la colección, casi todos de
+;          Hacker International, con el ID a cero), se queda la que haya elegido el jugador con el botón.
 ;   $EA09  final de ReadPads ($E9EB, la lectura de los mandos a la que llaman todas las rutinas de mandos de la
 ;          BIOS)                  -> mandos    (si ve B + Select, se lo dice a la FPGA ($4217), que lleva la cuenta
 ;          del cambio de cara a mano: ver hdl/rtl/mapper_fds.v. La FPGA también espía $4016, para los juegos que
 ;          leen el mando ellos mismos)
+;   $EEDF  LDA $4032 inicial del arranque -> espera_ini (la BIOS decide ahí si suena la música: medido en emu
+;          con la BIOS real, si esa primera lectura dice «dentro» y el bucle $EF33 dice «fuera», la animación
+;          corre muda, 0 fotogramas audibles; con las dos «fuera», música normal. En 1.5.3 fuera aún no estaba
+;          puesto en $EEDF, porque espera solo se armaba en $EF33)
+;   $EF33  LDA $4032 del bucle de arranque (la BIOS pregunta una vez por fotograma si el disco está dentro
+;          mientras suena la música; igual en Rev 0, Rev 1 y Twin: solo cambian el motor y los datos de la
+;          pantalla)              -> espera    (con la opción de música, contesta «fuera» hasta que la música
+;          acaba; medido con la BIOS Rev 1 en el banco: ReadPads se llama una sola vez en el arranque, así
+;          que contar ReadPads no renueva la expulsión y el disco entraba a los ~2 s pasara lo que pasara)
 
         .setcpu "6502"
 
@@ -49,11 +58,18 @@ COPIA4025 = $FA                 ; la BIOS guarda aquí lo último escrito en $40
 COPIA4026 = $F9
 MODO_IRQ  = $0101               ; la BIOS: $40 = la próxima IRQ es del disco
 CARAS     = $5FFF               ; lo escribe el OS
+ESPERA    = $5FFE               ; espera con el disco fuera al arrancar, en unidades de 2 preguntas del bucle
+                                ; de arranque $EF33 (una por fotograma, medido; lo escribe el OS; 0 = sin
+                                ; espera). Medido en el emulador emu con la BIOS real sin disco: la música
+                                ; acaba en el fotograma 368 (~6,13 s) y la primera pregunta es hacia el 6,
+                                ; así que 185 = 370 preguntas dejan entrar el disco hacia el fotograma 376,
+                                ; con la música ya acabada. $FF = manual: fuera hasta pulsar A (espera).
+                                ; OJO: $5000-$5FFF es solo lectura en modo juego:
+                                ; aquí no se puede contar (la cuenta va en la cabeza, $4213/$4214).
+SACAR     = $4218               ; escribir: disco fuera 77 fotogramas (~1,3 s) y dentro otra vez
 ID_BIOS   = $00                 ; puntero al ID que pide el juego (lo deja la BIOS antes de $E445)
 MOTOR     = $E6E3               ; lo primero que hace $E445 (la BIOS)
 COMPROBAR = $E448               ; el resto de $E445
-LISTA     = $02                 ; LoadFiles: puntero a la lista de IDs de archivo que hay que cargar (hasta $FF)
-VUELTA_CARGA = $E21C            ; LoadFiles llama a $E21A, que empieza con JSR $E445: esta es su vuelta en la pila
 
         .segment "PARCHE"
 cabecera:
@@ -213,33 +229,16 @@ saltar: txa
 
 ; ------------------------------------------------------------------ buscar_cara (en lugar de $E445)
 ; Busca, empezando por la cara puesta y dando la vuelta, la primera cuyo ID (bytes 15-24 del bloque 1) coincide con
-; los 10 bytes que pide el juego en (ID_BIOS),y ($FF = cualquiera, como en la BIOS). Si la llama LoadFiles (vuelta a
-; $E21C: la subrutina de $E21A empieza con JSR $E445), además tiene que tener alguno de los archivos que pide el juego
-; (la lista en (LISTA), hasta $FF): los discos de Hacker International / Super Pig llevan el mismo ID en las dos caras
-; y el juego no puede ver el «disco sacado» ($4032 no llega a la CPU en el N8 de NES), así que sin esto se quedaba en
-; la cara A y daba error al pedir la B (#18). Si ninguna cara con el ID tiene esos archivos, vale la primera con el ID;
-; si ninguna coincide, deja la cara que había: la BIOS dará su error de disco equivocado, como en la consola.
-; Pila: carga (1 = LoadFiles), la cara de antes y la primera con el ID ($FF = ninguna).
+; los 10 bytes que pide el juego en (ID_BIOS),y ($FF = cualquiera, como en la BIOS). Si ninguna coincide, deja la
+; cara que había: la BIOS dará su error de disco equivocado, como en la consola.
 buscar_cara:
         lda     #1
         sta     VENT_ON
         lda     CARAS                       ; caras que faltan por mirar
         sta     APOYO
         sta     N_CARAS                     ; (y para el cambio de cara a mano)
-        tsx                                 ; ¿la llama LoadFiles? (vuelta = $E21C)
-        lda     #0
-        ldy     $0102,x
-        cpy     #>VUELTA_CARGA
-        bne     :+
-        ldy     $0101,x
-        cpy     #<VUELTA_CARGA
-        bne     :+
-        lda     #1
-:       pha                                 ; carga
         lda     CARA
         pha                                 ; la de antes
-        lda     #$FF
-        pha                                 ; la primera con el ID
 @cara:  lda     #0
         sta     CAB_LO
         sta     CAB_HI
@@ -252,15 +251,8 @@ buscar_cara:
 @igual: iny
         cpy     #10
         bne     @byte
-        tsx                                 ; el ID coincide
-        lda     $0103,x
-        beq     @vale                       ; no es LoadFiles: esta vale
-        lda     $0101,x
-        bpl     :+
-        lda     CARA                        ; la primera con el ID
-        sta     $0101,x
-:       jsr     tiene
-        bcs     @vale
+        pla                                 ; esta vale
+        jmp     sigue
 @otra:  lda     APOYO
         sec
         sbc     #1
@@ -273,120 +265,11 @@ buscar_cara:
         ldx     #0
 :       stx     CARA
         jmp     @cara
-@vale:  pla                                 ; esta: fuera la primera, la de antes y carga
-        pla
-        pla
-        jmp     cero
 @ninguna:
-        pla                                 ; la primera con el ID, si la hay
-        bmi     @antes
+        pla                                 ; ninguna: la de antes
         sta     CARA
-        pla
-        pla
-        jmp     cero
-@antes: pla                                 ; ninguna: la de antes
-        sta     CARA
-        pla
-cero:   lda     #0                          ; la cabeza al principio de la cara (tiene la ha movido)
-        sta     CAB_LO
-        sta     CAB_HI
 sigue:  jsr     MOTOR                       ; las instrucciones de $E445 que tapa el enganche
         jmp     COMPROBAR
-
-; ------------------------------------------------------------------ tiene (para buscar_cara)
-; Acarreo = 1 si la cara puesta tiene algún archivo cuyo ID está en la lista de LoadFiles ((LISTA), hasta $FF, como mucho
-; 20). Recorre la cara: bloque 2 en 56 (nº de archivos en 57) y los archivos desde 58: bloque 3 (16 bytes: ID en +2,
-; tamaño en +13/+14) y bloque 4 (1 + tamaño); el .fds no lleva CRC. Usa A, X, Y, la cabeza y la pila; APOYO guarda la
-; base del marco mientras tanto (y vuelve a valer lo que valía): $0101,base = posición baja, +1 alta, +2 archivos.
-tiene:  lda     APOYO
-        pha
-        ldx     #57
-        ldy     #0
-        jsr     leer                        ; nº de archivos
-        pha
-        lda     #0
-        pha
-        lda     #58
-        pha
-        tsx
-        stx     APOYO
-@arch:  ldx     APOYO
-        lda     $0103,x
-        beq     @no
-        lda     #2
-        jsr     leer_off                    ; ID del archivo
-        ldy     #0
-@l:     pha
-        lda     (LISTA),y
-        cmp     #$FF
-        beq     @fl
-        pla
-        cmp     (LISTA),y
-        beq     @si
-        iny
-        cpy     #20
-        bne     @l
-        beq     @sig
-@fl:    pla
-@sig:   lda     #14
-        jsr     leer_off                    ; tamaño alto
-        pha
-        lda     #13
-        jsr     leer_off                    ; tamaño bajo
-        ldx     APOYO
-        clc
-        adc     $0101,x                     ; posición + tamaño
-        sta     $0101,x
-        pla
-        adc     $0102,x
-        sta     $0102,x
-        lda     $0101,x                     ; + 17 (bloque 3 y la marca del bloque 4)
-        clc
-        adc     #17
-        sta     $0101,x
-        bcc     :+
-        inc     $0102,x
-:       dec     $0103,x
-        jmp     @arch
-@si:    sec
-        bcs     @sal
-@no:    clc
-@sal:   pla                                 ; posición y archivos (PLA no toca el acarreo)
-        pla
-        pla
-        pla
-        sta     APOYO
-        rts
-
-; A = desplazamiento: A = el byte de la cara en la posición del marco (APOYO) + A. Usa X e Y.
-leer_off:
-        ldx     APOYO
-        clc
-        adc     $0101,x
-        pha
-        lda     $0102,x
-        adc     #0
-        tay
-        pla
-        tax
-; X, Y = posición (baja, alta) en la cara puesta: A = el byte (la cabeza queda ahí; la ventana es su KB).
-leer:   stx     CAB_LO
-        sty     CAB_HI
-        tya
-        and     #$03
-        beq     @p0
-        cmp     #$01
-        beq     @p1
-        cmp     #$02
-        beq     @p2
-        lda     VENTANA + $300,x
-        rts
-@p2:    lda     VENTANA + $200,x
-        rts
-@p1:    lda     VENTANA + $100,x
-        rts
-@p0:    lda     VENTANA,x
-        rts
 
 ; ------------------------------------------------------------------ mandos (en el final de ReadPads, $EA09)
 ; Lo que había: DEX, BNE al bucle y RTS. Al acabar, si B + Select están pulsados (en el mando 1 o en el de
@@ -397,14 +280,129 @@ mandos: dex
         jmp     LEE_PADS
 @fin:   php
         pha
-        lda     PAD1
+@combo: lda     PAD1
         ora     PAD_EXP
         and     #COMBO
         cmp     #COMBO
-        bne     @sale
+        bne     @manual
         sta     BOTON
+@manual:
+        lda     PAD1                    ; Select+izquierda: sacar el disco, esperar ~1 s y meter la cara
+        ora     PAD_EXP                 ; siguiente (el HDL lo saca 77 fotogramas al escribir en $4218)
+        and     #$23                    ; Select + izquierda/derecha
+        cmp     #$22
+        bne     @suelta
+        lda     APOYO                   ; solo al pulsar (APOYO lo pisa xfer al leer el disco, así que
+        bne     @sale                   ; mantenerlo tras una carga puede repetir o perder una vez)
+        inc     APOYO
+        lda     CARAS
+        sta     N_CARAS
+        lda     CARA
+        clc
+        adc     #1
+        cmp     CARAS
+        bcc     @cara
+        lda     #0
+@cara:  sta     CARA
+        sta     SACAR                   ; fuera ~1,3 s y dentro ya con la cara nueva
+        jmp     @sale
+@suelta:
+        lda     #0
+        sta     APOYO
 @sale:  pla
         plp
+        rts
+
+; ------------------------------------------------------------------ espera (en lugar de LDA $4032 en $EF33)
+; El bucle de arranque pregunta una vez por fotograma si el disco está dentro (LDA $4032; AND #1; BNE atrás) y
+; ReadPads solo se llama una vez en todo el arranque (medido), así que la cuenta va aquí. Sin espera (ESPERA = 0)
+; contesta lo de siempre, $4032. Con espera contesta «fuera» ($47) y renueva la expulsión ($4218) hasta que toca
+; entrar, y entonces contesta el estado real ($4230, el que el OS dejó en las demás lecturas de la BIOS). La
+; cuenta va en la cabeza (aún no se usa; arranque/buscar_cara la ponen a 0 al cargar): automática, CAB_HI =
+; unidades de 2 preguntas y CAB_LO = predivisor, con CAB_LO = $FF de marca de acabado; manual (ESPERA = $FF),
+; CAB_LO = 0 hasta ver el botón A suelto (el A con el que se lanzó el juego no cuenta), 1 esperando a que se
+; pulse, y al pulsarlo se espera a que se suelte antes de dejar entrar el disco, para que esa pulsación no le
+; llegue al juego. Acabada la espera este enganche ya no se ejecuta (la BIOS sale del bucle y en el juego el A
+; es un botón normal); si la BIOS volviera al bucle, la marca $FF contesta el estado real sin rearmar nada.
+; Sale con A = estado, X e Y intactos (como el LDA que sustituye).
+espera: lda     ESPERA
+        beq     @real0
+        cmp     #$FF
+        beq     @manual
+        lda     CAB_LO
+        cmp     #$FF                    ; ya entró: estado real, sin rearmar
+        beq     @real
+        lda     CAB_HI
+        bne     @cuenta
+        lda     CAB_LO
+        bne     @real                   ; cabeza en uso sin cuenta: no tocar nada
+        lda     ESPERA                  ; primera pregunta: armar la cuenta
+        sta     CAB_HI
+        lda     #2
+        sta     CAB_LO
+@cuenta:
+        sta     SACAR                   ; fuera otros 77 fotogramas
+        dec     CAB_LO
+        bne     @fuera
+        lda     #2
+        sta     CAB_LO
+        dec     CAB_HI
+        bne     @fuera
+        lda     #$FF                    ; cuenta acabada: entra ya
+        sta     CAB_LO
+        bne     @real
+@manual:
+        lda     CAB_LO
+        cmp     #$FF
+        beq     @real
+        sta     SACAR                   ; fuera mientras se espera el A
+        jsr     lee_a                   ; acarreo = A pulsado (mando 1 o expansión)
+        bcc     @suelto
+        lda     CAB_LO
+        beq     @fuera                  ; aún no se ha visto suelto: no cuenta
+@apretado:                              ; pulsado ya armado: esperar a que se suelte
+        jsr     lee_a
+        bcs     @apretado
+        lda     #$FF
+        sta     CAB_LO
+        bne     @real
+@suelto:
+        lda     #1                      ; armado: el próximo A mete el disco
+        sta     CAB_LO
+@fuera: lda     #$47                    ; disco fuera (con el bus abierto de $4032)
+        rts
+@real:  lda     $4230
+        rts
+@real0: lda     $4032
+        rts
+
+; Primera lectura de $4032 al arrancar ($EEDF): con espera (música o manual) contesta «fuera» y saca el disco
+; ya, sin contar (la cuenta va en espera, $EF33); sin espera, o con la espera ya acabada (marca $FF), el estado
+; real. Sin esto la BIOS veía el disco dentro al principio y la animación corría muda (medido en emu).
+espera_ini:
+        lda     ESPERA
+        beq     @real0
+        lda     CAB_LO
+        cmp     #$FF
+        beq     @real
+        sta     SACAR                   ; fuera desde el principio
+        lda     #$47
+        rts
+@real:  lda     $4230
+        rts
+@real0: lda     $4032
+        rts
+
+; Lee el botón A (el primero tras el strobe) en $4016: acarreo = 1 si está pulsado, en el mando 1 (D0) o en el
+; de expansión de la Famicom (D1). La BIOS no lee el mando durante la animación de arranque (medido), así que
+; el strobe no le pisa nada. Toca A; X e Y intactos.
+lee_a:  lda     #1
+        sta     $4016
+        lda     #0
+        sta     $4016
+        lda     $4016
+        and     #$03
+        cmp     #1                      ; acarreo = algún bit a 1
         rts
 
 ; ------------------------------------------------------------------ tabla de enganches para el OS
@@ -428,4 +426,8 @@ enganches:
         .byte   3, $4C, <buscar_cara, >buscar_cara
         .word   $EA09
         .byte   3, $4C, <mandos, >mandos
+        .word   $EF33
+        .byte   3, $20, <espera, >espera
+        .word   $EEDF
+        .byte   3, $20, <espera_ini, >espera_ini
         .word   0

@@ -1,8 +1,8 @@
 """banco.py — el modo banco del OS propio del N8 (os/src/banco.s), visto desde el PC.
 
 Con EDFC/BANCO.TXT en la SD, el OS no enseña el menú: enseña una pantalla con una entrada de la lista y su número
-en dos filas de bloques (filas 16 y 17, columnas 2-19: bloque de marca, 16 bits del número del más alto al más bajo
-y bloque de marca; la fila 17 es el complemento). Start lanza la entrada; derecha/izquierda pasan a la siguiente o
+en dos filas de bloques (filas de tiles 14 y 16, columnas 1-18: bloque de marca, 16 bits del número del más alto al más bajo
+y bloque de marca; la segunda es el complemento). Start lanza la entrada; derecha/izquierda pasan a la siguiente o
 la anterior; tras el juego, el botón RESET vuelve a la pantalla con la siguiente. Así prueba.py no navega por el
 menú: escribe la lista, comprueba el número en la captura y pulsa Start.
 """
@@ -12,7 +12,7 @@ import pathlib
 import numpy as np
 
 LISTA = "EDFC/BANCO.TXT"
-FILA_A, FILA_B, COL0 = 16, 17, 2
+FILA_A, FILA_B, COL0 = 14, 16, 1   # fase 2: filas lógicas 6 y 7 a 16 px (tiles 14-15 y 16-17), columna 1
 UMBRAL = 90                 # luminancia de un bloque (blanco del OS: ~200; fondo negro: ~10)
 
 

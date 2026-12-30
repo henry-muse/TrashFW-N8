@@ -27,9 +27,9 @@
         .include "version.inc"
         .include "textos_ids.inc"
 
-        .export principal, nmi, ppu_dir, cadena, info_de_ent, dec16, fila_blanca, copia_src
-        .export vol_reg, textos_fijos, espacio, sin_scroll, repetir, subir_filas, releer_lista
-        .export fila_roja, fila_info, fila_reg, reencender, firma_opc, opc_bits, opc_rst, pintar_fijos, compon_ayuda, temas
+        .export principal, nmi, ppu_dir, info_de_ent, dec16, fila_blanca, copia_src
+        .export vol_reg, espacio, sin_scroll, repetir, subir_filas, releer_lista
+        .export fila_roja, fila_info, fila_reg, reencender, firma_opc, opc_bits, opc_rst, opc_info, opc_sd_err, pintar_fijos, compon_ayuda, temas, opc_cargar
         .export filas_txt, fuente, paleta, reg_chr, borrar_pantalla, compon_diag, fila_dst, marca_fila
         .exportzp antes, nuevos, fila_sub, filas_pend, sel_ant
         .import txt_src, txt_ptr, ovl_localizar, ovl_cargar
@@ -121,12 +121,15 @@ sel_tap:    .res 1              ; Select solo: fotogramas que lleva pulsado (1-3
         .segment "BSS"
 vol_reg:    .res 6              ; volumen del sonido de expansión de cada chip: FDS, VRC6, VRC7, 5B, N163, MMC5; 0-8 (4 = calibrado),
                                 ; el valor del reg 137 al lanzar un juego con ese chip (lanzar.s)
+opc_info:   .res 1              ; 顯示遊戲資訊 (1; de fábrica 1): N8OP +17 (y +18 = su suma + $A5). A 0, la fila de
+                                ; información va en blanco y no se lee la cabecera del archivo al mover el cursor
 opc_rst:    .res 1              ; RESET reinicia el juego (1; de fábrica 0): N8OP +15 (y +16 = su suma + $A5); lanzar.s, reg 136
 opc_bits:   .res 1              ; opciones: bit 0 = diagnóstico a la vista (de fábrica, 0); bit 1 = 1: no abrir el último juego al
                                 ; encender (de fábrica, 0 = sí); bits 2-3 = tema de colores (0 = clásico); bits 4-5 = idioma
                                 ; (0 inglés, 1 español, 2 portugués; el 3 no vale); bit 6 = 1: tras RESET en un juego, el menú
                                 ; abre la raíz con el cursor arriba (de fábrica, 0 = vuelve al juego); bit 7 = 1: trucos Game Genie
                                 ; activados (de fábrica, 0 = no) (opciones.s, idioma.s, gg.s)
+opc_sd_err: .res 1              ; phase2.6: resultado guardar SETTINGS ($FF sin intentar, 0 ok, 1 no encontrado, 2 CMD24, 3 verificación); residente, no en FDSBSS/banco 8
 diag_err:   .res 1              ; código del error de la tarjeta o de la FAT que se ve en la fila de la SD
 esc_act:    .res 1              ; 1 = el nombre de la fila elegida se desplaza (esc_pinta)
 esc_pos:    .res 1              ; letras que se ha desplazado ya (0 = la fila tal como está en filas_txt)
@@ -156,18 +159,12 @@ RUTA_TAM = 1 + 4 * PROF + PROF + PROF + NOM * PROF      ; ruta_n ... ruta_nom, s
         jsr     ppu_dir
 .endmacro
 
-.macro escribe txt              ; escribe una cadena fija
-        lda     #<txt
-        sta     ptr
-        lda     #>txt
-        sta     ptr+1
-        jsr     cadena
-.endmacro
 
 principal:
         lda     #$FF
         sta     dir_min
-        jsr     opc_cargar              ; el volumen guardado (también para el modo banco)
+        sta     opc_sd_err              ; aún no se ha intentado guardar (el diagnóstico enseña FF, no un falso 00)
+        jsr     opc_defecto             ; phase2.6: valores de fábrica; los de la SD llegan con el logo (opc_sd_leer)
         lda     #REG_CHR
         sta     REG_SEL
         lda     #0
@@ -210,7 +207,12 @@ principal:
         lda     idi_fallo
         sta     msj_ini
 :
-        jsr     banco                   ; con EDFC/BANCO.TXT: la pantalla del modo banco (no vuelve)
+        lda     #OVL_OPC                ; overlay 1: lee EDFC/SETTINGS.BIN (única fuente; sin archivo, de fábrica)
+        jsr     ovl_cargar              ; y, solo en frío, el logo de arranque (opciones.s logo_boot)
+        bcs     @sin_logo
+        jsr     OVL_TAB + 3
+@sin_logo:
+        jsr     banco                   ; tras leer la SD: el modo banco usa los valores de la tarjeta
         lda     #0
         sta     pagina
         sta     fila_c
@@ -687,9 +689,7 @@ abrir_sel:
         ldx     fila_c
         lda     filas_dir,x
         bne     entrar
-        lda     opc_bits
-        bpl     @lanza                  ; trucos Game Genie en «No»
-        jsr     gg_prep
+        jsr     gg_prep                 ; aviso FIX.BIN siempre; trucos solo con opc_bits bit 7 (gg.s)
         bcs     @lanza
         jsr     gg_aviso                ; (un fallo del overlay no impide lanzar)
         bcs     @lanza
@@ -1127,6 +1127,27 @@ ent_sig:
         lda     (dir_ent),y
         and     #$02
         bne     @otra
+        lda     ruta_n                  ; fase 2: la carpeta EDFC de la raíz no se enseña (es del sistema)
+        bne     @visible
+        ldy     #11
+        lda     (dir_ent),y
+        and     #$10
+        beq     @visible
+        ldy     #3
+@edfc:  lda     (dir_ent),y
+        cmp     n_edfc,y
+        bne     @visible
+        dey
+        bpl     @edfc
+        ldy     #10                     ; y el resto del nombre 8.3, espacios
+@esp:   lda     (dir_ent),y
+        cmp     #' '
+        bne     @visible
+        dey
+        cpy     #3
+        bne     @esp
+        jmp     @otra
+@visible:
         ldy     #0
         lda     (dir_ent),y
         cmp     #'.'
@@ -1664,9 +1685,23 @@ mostrar_info:
         jsr     fila_blanca
         lda     filas_pag
         beq     @nada
+        lda     opc_info                ; 顯示遊戲資訊 en 關 y el nombre cabe: ni buscar la entrada (sin SD);
+        bne     @buscar                 ; solo un nombre largo (fila llena) necesita el desplazamiento
+        ldx     fila_c
+        inx
+        jsr     fila_dst
+        ldy     #29
+        lda     (dst),y
+        cmp     #' '
+        beq     @nada
+@buscar:
         jsr     buscar_sel              ; (la entrada también da el nombre entero para esc_preparar)
         bcs     @nada
+        ldx     #FILA_INFO
+        jsr     fila_dst
         jsr     esc_preparar
+        lda     opc_info                ; 顯示遊戲資訊 en 關: fila en blanco y ni leer la cabecera (sin SD)
+        beq     @nada
         ldx     fila_c
         lda     filas_dir,x
         bne     @nada                   ; carpeta: nada más
@@ -2122,7 +2157,7 @@ cargar_ultimo:
 ; ------------------------------------------------------------------------------------------------ opciones
 ; Opciones: la pantalla de opciones (opciones.s, el overlay 1) corre en el banco 8: ovl_cargar lo lee de la tarjeta y deja
 ; el banco 8 en la ventana. Si no se puede (OS.BIN no encontrado o de otra compilación...), el mensaje L_SD con su código.
-OPC = $6120                     ; banco 8: "N8OP", +4 paso del FDS (0-8), +5 suma, +6 opciones, +7 suma + $A5, +8..+13 pasos de FDS, VRC6, VRC7, 5B, N163 y MMC5, +14 $5A + su suma, +15 RESET reinicia el juego (0/1), +16 suma + $A5
+; phase2.6: ajustes solo en EDFC/SETTINGS.BIN (sector N8OP de 19 bytes); la pila ya no guarda ajustes.
 opciones:
         lda     #0
         sta     esc_act
@@ -2136,7 +2171,7 @@ opciones:
 ; (+8..+13, con +14 = $5A + su suma) valen si cuadra su suma; si no, pero +4 y +5 sí (un N8OP de la v1.0.0, con un solo
 ; paso para todos), los seis chips toman el de +4. Las opciones (+6, con +7 = +6 + $A5) solo valen si cuadra su suma: un
 ; N8OP viejo, de antes de las opciones, sigue valiendo para el volumen y deja el diagnóstico apagado.
-opc_cargar:
+opc_defecto:
         lda     #4
         ldx     #5
 @d:     sta     vol_reg,x
@@ -2145,58 +2180,73 @@ opc_cargar:
         lda     #0
         sta     opc_bits
         sta     opc_rst
-        jsr     banco_marca
+        lda     #1                      ; 顯示遊戲資訊: de fábrica, 開
+        sta     opc_info
+        rts
+
+; phase2.6: la SD es la única fuente de ajustes. opc_sd_leer deja el sector SETTINGS.BIN en `sector`
+; y aquí se aplica entero (volumen, tema, diagnóstico, último juego, GG, FDS, RESET, información).
+; La pila N8OP del banco 8 ya no se lee: sin SETTINGS.BIN válido quedan los valores de fábrica.
+opc_cargar:
+        jsr     opc_defecto
         ldx     #3
-@f:     lda     OPC,x
+@f:     lda     sector,x
         cmp     firma_opc,x
         bne     @no
         dex
         bpl     @f
-        lda     OPC+4                   ; el paso del FDS (de la v1.0.0, el de todos los chips)
+        lda     sector+4
         cmp     #9
         bcs     @no
         tax
         adc     #$5A                    ; (acarreo = 0)
-        cmp     OPC+5
+        cmp     sector+5
         bne     @no
         txa
         ldx     #5
 @m:     sta     vol_reg,x
         dex
         bpl     @m
-        ldy     #$5A                    ; los seis pasos (+8..+13, cada uno 0-8) y su suma (+14 = $5A + los seis)
+        ldy     #$5A
         ldx     #5
-@s:     lda     OPC+8,x
+@s:     lda     sector+8,x
         cmp     #9
         bcs     @op
         sta     tmp
         tya
-        adc     tmp                     ; (acarreo = 0)
+        adc     tmp
         tay
         dex
         bpl     @s
-        cpy     OPC+14
+        cpy     sector+14
         bne     @op
         ldx     #5
-@v:     lda     OPC+8,x
+@v:     lda     sector+8,x
         sta     vol_reg,x
         dex
         bpl     @v
-@op:    lda     OPC+15                  ; RESET reinicia el juego: 0 o 1 con su suma (un N8OP de antes: 0)
+@op:    lda     sector+15
+        cmp     #2
+        bcs     @inf
+        tax
+        adc     #$A5
+        cmp     sector+16
+        bne     @inf
+        stx     opc_rst
+@inf:   lda     sector+17
         cmp     #2
         bcs     @o6
         tax
-        adc     #$A5                    ; (acarreo = 0)
-        cmp     OPC+16
+        adc     #$A5
+        cmp     sector+18
         bne     @o6
-        stx     opc_rst
-@o6:    lda     OPC+6
+        stx     opc_info
+@o6:    lda     sector+6
         clc
         adc     #$A5
-        cmp     OPC+7
+        cmp     sector+7
         bne     @no
-        lda     OPC+6
-        and     #%11001111              ; los bits 4-5 eran el idioma: TrashFW es solo en chino
+        lda     sector+6
         sta     opc_bits
 @no:    rts
 
@@ -2281,12 +2331,12 @@ compon_diag:
         sta     (dst),y
         iny
         jsr     compon_sd
-        ldy     #24                     ; los contadores, en hexadecimal, al final de la fila
-        lda     arranques
-        jsr     hex_dst
+        ldy     #24                     ; resets, vueltas y resultado guardar SETTINGS (FF sin intentar)
         lda     resets
         jsr     hex_dst
         lda     vueltas
+        jsr     hex_dst
+        lda     opc_sd_err              ; phase2.4: resultado escritura SETTINGS (0 ok)
         jmp     hex_dst
 @fin:   rts
 
@@ -2418,28 +2468,16 @@ espacio:
         sta     PPUDATA
         rts
 
-; Escribe en PPUDATA el texto de 0 terminado que apunta ptr.
-cadena:
-        ldy     #0
-@c:     lda     (ptr),y
-        beq     @fin
-        sta     PPUDATA
-        iny
-        bne     @c
-@fin:   rts
-
 ; La fuente (fuente.py): 224 glifos de $20-$FF, un plano, 8 bytes cada uno. La PPU lleva dos tablas de patrones iguales salvo
 ; el plano: la $0000 (el color 1 de la paleta: plano 0 = glifo) para todo el texto y la $1000 (el color 2, el rojo: plano 1 =
 ; glifo) que la FPGA sirve en la fila elegida (REG_ROJA). El tile t es el carácter t; los tiles $00-$1F quedan vacíos.
 ; Los glifos $20-$7F van en la ROM (`fuente`: siempre están, también para los errores de la tarjeta); los de $80-$FF, en
 ; la ranura 2 de overlays (OVL_FUENTE, eeprom.s) y los sube fuente_alta una vez montada la tarjeta; sin ellos esos tiles
-; quedan vacíos. Pantalla apagada.
+; quedan vacíos. Pantalla apagada. Fase 2: solo el triple del menú (bancos 127/0/1); ya no hay pantallas 8px.
 subir_fuente:
         lda     #0
         jsr     sf_triple               ; bancos 127/0/1: el menú a 16 px (zh16.s reparte encima)
-        lda     #3
-        jsr     sf_triple               ; bancos 2/3/4: la fuente 8px de las pantallas de fase 2 (con REG_CHR = 3),
-        lda     #0                      ; para que el reparto de tiles del menú no las deje sin letras
+        lda     #0
         jmp     reg_chr
 ; A = valor de REG_CHR del triple: sube las tres copias (tabla $0000 plano 0, $1000 plano 1 y $1000 los dos planos
 ; en el banco siguiente, con REG_CHR + 1) y deja REG_CHR como estaba.
@@ -2534,8 +2572,6 @@ fuente_alta:
         sta     pt_err
         rts
 @ok:    lda     #0
-        jsr     @triple
-        lda     #3
         jsr     @triple
         lda     #0
         jmp     reg_chr
@@ -2638,35 +2674,6 @@ borrar_pantalla:
         rts
 
 ; Registros con formato: dirección alta, baja, texto, 0. Termina con un byte alto $FF.
-textos_fijos:
-        ldy     #0
-@r:     lda     (ptr),y
-        cmp     #$FF
-        beq     @fin
-        pha
-        iny
-        lda     (ptr),y
-        tax
-        pla
-        jsr     ppu_dir
-        iny
-@c:     lda     (ptr),y
-        beq     @fin_texto
-        sta     PPUDATA
-        iny
-        bne     @c
-@fin_texto:
-        iny
-        tya                             ; avanzar ptr para no depender de Y < 256
-        clc
-        adc     ptr
-        sta     ptr
-        bcc     @sin
-        inc     ptr+1
-@sin:   ldy     #0
-        jmp     @r
-@fin:   rts
-
 ; ------------------------------------------------------------------------------------------------ datos
         .segment "RODATA"
 
@@ -2689,6 +2696,7 @@ t_r1:       .byte " R1=", 0
 t_mapper:   .byte "Mapper ", 0
 t_ram:      .byte "RAM", 0
 firma_ult:  .byte "N8UL"
+n_edfc:     .byte "EDFC"
 firma_opc:  .byte "N8OP"
 
 ; fila lógica (0 = cabecera) -> dónde está en filas_txt

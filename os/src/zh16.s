@@ -23,7 +23,7 @@
         .include "os.inc"
         .include "textos_ids.inc"
 
-        .export zh_cargar, zh_ok, zh_pintar, zh_fila, zh_modo, zh_cabe_fila, zh_espera_vb
+        .export zh_cargar, zh_ok, zh_pintar, zh_fila, zh_modo, zh_cabe_fila, zh_espera_vb, zh_opc_pag, zh_modo_ant
         .export zh_prepara, zh_prepara_src, zh_escribe
         .exportzp zh_lista
         .import filas_txt, fuente, ppu_dir, sin_scroll, txt_ptr, opc_bits, fila_reg
@@ -47,6 +47,8 @@ zh_ok:      .res 1              ; 1 = ZH.BIN cargado y bueno
 zh_modo:    .res 1              ; pantalla dibujada: 0 = menú, 1 = opciones
 zh_sig:     .res 1              ; siguiente tile libre del reparto (0 = lleno)
 zh_filas:   .res 1              ; filas lógicas de la pantalla
+zh_opc_pag: .res 1              ; página de opciones (la pone opciones.s antes de zh_pintar modo 1)
+zh_modo_ant: .res 1             ; modo de la última pintura ($FF = ninguna: hay que limpiar la nametable)
 
         .segment "TRABAJO"
 zh_tasc:    .res 128            ; código ASCII/especial -> tile (0 = sin tile; el espacio es el tile 0)
@@ -59,6 +61,8 @@ zh_bot:     .res 32
 ; ---------------------------------------------------------------------------------------------- ZH.BIN
 ; Carga EDFC/ZH.BIN en el banco 7. A = zh_ok (0 si falta o está mal: el menú sale con cuadros, no se cuelga).
 zh_cargar:
+        lda     #$FF
+        sta     zh_modo_ant
         lda     #0
         sta     zh_ok
         jsr     abrir_edfc
@@ -134,8 +138,15 @@ zh_repartir:
         lda     #2                      ; el tile 1 es el blanco dedicado; el reparto empieza en el 2
         sta     zh_sig
         lda     zh_modo
-        bne     @opc
-        jsr     reserva_menu
+        cmp     #1
+        beq     @opc
+        bcc     @menu
+        lda     #<res_ascii             ; fase 2: pantalla genérica de 14 filas lógicas (volumen, controles,
+        ldx     #>res_ascii             ; acerca de, trucos, banco); lo dinámico ya va compuesto en las filas
+        jsr     reserva_ascii
+        lda     #14
+        bne     @filas
+@menu:  jsr     reserva_menu
         lda     #14                     ; cabecera + 10 de lista + información + ayuda + diagnóstico
         bne     @filas
 @opc:   jsr     reserva_opciones
@@ -148,9 +159,9 @@ zh_repartir:
         jsr     escanear_fila
         inc     zh_k
         lda     zh_k
-        cmp     zh_filas
-        bne     @f
-        rts
+        cmp     #14                     ; en opciones, las filas 9-13 traen las descripciones de la página
+        bne     @f                       ; (opciones.s): sus glifos quedan repartidos y mover el cursor no
+        rts                             ; repinta la página (antes las filas 3-4 parpadeaban)
 
 ; Reserva del menú: lo que puede cambiar sin repintar la página (información, ayuda, diagnóstico).
 reserva_menu:
@@ -168,12 +179,15 @@ reserva_menu:
         jmp     reserva_ascii
 
 ; Reserva de opciones: valores y descripciones que cambian al mover el cursor o con ◀▶.
-reserva_opciones:
-        lda     #<res_opc
+reserva_opciones:                       ; sin reserva ASCII: título, ayuda y descripciones ya traen
+        lda     zh_opc_pag              ; dígitos y flechas; reservar «0123456789:/» gastaba ~20 tiles
+        beq     @p1                     ; y dejaba descripciones/temas sin sitio (parpadeo al mover el cursor)
+        lda     #<res_opc2              ; páginas 2-3: sin nombres de tema (solo están en la 1)
+        ldx     #>res_opc2
+        jmp     reserva_lista
+@p1:    lda     #<res_opc               ; página 1: con temas, sin «撳A查看» (solo páginas 2-3)
         ldx     #>res_opc
-        jsr     reserva_lista
-        lda     #<res_ascii_opc
-        ldx     #>res_ascii_opc
+        jmp     reserva_lista
 reserva_ascii:                          ; A:X = la cadena ASCII de la reserva
         sta     ptr
         stx     ptr+1
@@ -521,7 +535,7 @@ columna:                                ; 8 filas de la columna zh_q+1 del glifo
         rts
 
 ; ---------------------------------------------------------------------------------------------- pintado
-; A = pantalla (0 menú, 1 opciones): reparte tiles, sube glifos y pinta las filas lógicas de filas_txt. Apaga y
+; A = pantalla (0 menú, 1 opciones, 2 genérica fase 2): reparte tiles, sube glifos y pinta las filas lógicas de filas_txt. Apaga y
 ; enciende la pantalla; la fila roja la pone quien llama (fila_roja / opciones).
 zh_pintar:
         sta     zh_modo
@@ -541,6 +555,9 @@ zh_pintar:
         ldx     #REG_CHR
         jsr     fila_reg
         jsr     subir_glifos
+        lda     zh_modo                 ; mismo modo que la pintura anterior (cambio de página): la
+        cmp     zh_modo_ant             ; nametable ya está en blanco en los huecos y los atributos ya
+        beq     @filas                  ; son los de este modo; limpiar otra vez alargaba el apagón
         lda     #$20                    ; nametable a blanco y atributos según la pantalla
         ldx     #$00
         jsr     ppu_dir
@@ -557,7 +574,8 @@ zh_pintar:
         jsr     ppu_dir
         ldx     #0                      ; atributos: un byte por fila, repetido en las 8 columnas
 @a:     lda     zh_modo
-        bne     @a_opc
+        cmp     #1                      ; solo opciones usa atr_opc; la genérica (2), como el menú
+        beq     @a_opc
         lda     atr_menu,x
         jmp     @a_pon
 @a_opc: lda     atr_opc,x
@@ -568,6 +586,8 @@ zh_pintar:
         inx
         cpx     #8
         bne     @a
+@filas: lda     zh_modo
+        sta     zh_modo_ant
         lda     #0
         sta     zh_k
 @f:     ldx     zh_k
@@ -766,7 +786,8 @@ zh_escribe:
         adc     #2
         sta     zh_i
         lda     zh_modo
-        beq     @dir
+        cmp     #1                      ; el hueco tras las opciones solo existe en modo 1
+        bne     @dir
         lda     zh_k
         cmp     #6
         bcc     @dir
@@ -893,13 +914,15 @@ res_menu:
         .byte   T_AYUDA, T_RAIZ, T_VACIA, T_PILA, T_FDS, T_CARAS, T_CARA, T_M1, 0
 res_diag:
         .byte   T_ARR, T_FRIO, T_RESET, T_VUELTA, T_CLUSTER, T_ERROR, T_MANDO, 0
-res_opc:                        ; solo valores (las descripciones, si traen glifos nuevos, repintan: opciones.s)
-        .byte   T_O_SI, T_O_NO, T_O_T0, T_O_T1, T_O_T2, T_O_T3, T_O_PAG, 0
+res_opc:                        ; valores página 1 (incluidos los nombres de tema: cambiar de tema no repinta)
+        .byte   T_O_SI, T_O_NO, T_O_T0, T_O_T1, T_O_T2, T_O_T3, 0
+res_opc2:                       ; valores páginas 2-3
+        .byte   T_O_SI, T_O_NO, T_O_PAG, 0
 res_ascii:
 .ifdef TEST_SIN_NOMBRES
         .byte   "0123456789:/-+!?KMRap", 1, 2, 3, 0   ; diagnóstico: reserva corta para que quepa
 .else
-        .byte   "0123456789 .:/-+#()<>[]%!?_=ABSTUDLRKaper", 1, 2, 3, 0   ; aper: «Mapper» de la información
+        .byte   "0123456789.:/-ABSTUDLRKaperx", 1, 2, 3, 4, 0   ; aper: «Mapper» de la información
 .endif
 res_ascii_opc:
         .byte   "0123456789:/", 1, 2, 3, 0
